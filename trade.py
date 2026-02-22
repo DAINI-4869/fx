@@ -22,7 +22,7 @@ class SignalConfig:
 @dataclass(frozen=True)
 class BacktestConfig:
     pip_size: float = 0.01  # USDJPY
-    spread_pips: float = 1.2
+    spread_pips: float = 0.2
     sl_pips: float = 100
     tp_pips: float = 10
 
@@ -189,6 +189,18 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Path to output trade history CSV (default: <input_stem>_trades.csv)",
     )
+    parser.add_argument(
+        "--sl-pips",
+        type=float,
+        default=100.0,
+        help="Stop-loss in pips (default: 100.0)",
+    )
+    parser.add_argument(
+        "--tp-pips",
+        type=float,
+        default=10.0,
+        help="Take-profit in pips (default: 10.0)",
+    )
     return parser.parse_args()
 
 
@@ -201,7 +213,7 @@ def main() -> None:
 
     df = load_ohlc(args.csv)
     signal_cfg = SignalConfig()
-    backtest_cfg = BacktestConfig()
+    backtest_cfg = BacktestConfig(sl_pips=args.sl_pips, tp_pips=args.tp_pips)
 
     long_signal, short_signal = build_signals(df, signal_cfg)
     trades = run_backtest(df, long_signal, short_signal, backtest_cfg)
