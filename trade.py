@@ -57,10 +57,21 @@ class BacktestConfig:
         return self.spread_pips * self.pip_size
 
 
+@dataclass(frozen=True)
+class AdaptiveAdxConfig:
+    enabled: bool = False
+    adx_period: int = 14
+    adx_low_th: float = 18.0
+    adx_high_th: float = 30.0
+    low_adx_size: float = 0.5
+    high_adx_tp_boost: float = 1.5
+
+
 DEFAULT_SIGNAL_CONFIG = SignalConfig()
 DEFAULT_REGIME_CONFIG = RegimeFilterConfig()
 DEFAULT_TREND_CONFIG = TrendDirectionConfig()
 DEFAULT_BACKTEST_CONFIG = BacktestConfig()
+DEFAULT_ADAPTIVE_ADX_CONFIG = AdaptiveAdxConfig()
 
 
 def load_ohlc(path: str) -> pd.DataFrame:
@@ -76,23 +87,17 @@ def build_signals(df: pd.DataFrame, cfg: SignalConfig) -> tuple[pd.Series, pd.Se
     l = df["low"]
     c = df["close"]
 
-    # pisp（レンジ率）
     x = np.log(h / l)
     xsq = x.pow(2)
-
-    # EWMA分散と標準偏差
     v = xsq.ewm(span=cfg.span, adjust=False).mean()
     sigma = np.sqrt(v)
 
-    # log(sigma) とその2階差分（加速度）
     u_series = pd.Series(np.log(np.maximum(sigma.to_numpy(), 1e-12)), index=df.index)
     a = u_series.diff().diff()
 
-    # 過熱（上位80%）
     u_q = u_series.rolling(cfg.qwin, min_periods=cfg.min_periods).quantile(cfg.quantile)
     overheat = u_series >= u_q
 
-    # ヒゲ排除
     rng = (h - l).replace(0, np.nan)
     body_ratio = (c - o).abs() / rng
     close_pos = (c - l) / rng
@@ -112,8 +117,40 @@ def compute_u_series(df: pd.DataFrame, span: int) -> pd.Series:
     xsq = x.pow(2)
     v = xsq.ewm(span=span, adjust=False).mean()
     sigma = np.sqrt(v)
-    u = np.log(np.maximum(sigma.to_numpy(), 1e-12))
-    return pd.Series(u, index=df.index)
+    return pd.Series(np.log(np.maximum(sigma.to_numpy(), 1e-12)), index=df.index)
+
+
+def compute_adx(df: pd.DataFrame, period: int) -> pd.Series:
+    high = df["high"]
+    low = df["low"]
+    close = df["close"]
+
+    up_move = high.diff()
+    down_move = -low.diff()
+
+    plus_dm = pd.Series(
+        np.where((up_move > down_move) & (up_move > 0), up_move, 0.0),
+        index=df.index,
+    )
+    minus_dm = pd.Series(
+        np.where((down_move > up_move) & (down_move > 0), down_move, 0.0),
+        index=df.index,
+    )
+
+    prev_close = close.shift(1)
+    tr = pd.concat(
+        [(high - low), (high - prev_close).abs(), (low - prev_close).abs()],
+        axis=1,
+    ).max(axis=1)
+
+    tr_smooth = tr.ewm(alpha=1 / period, adjust=False).mean()
+    plus_dm_smooth = plus_dm.ewm(alpha=1 / period, adjust=False).mean()
+    minus_dm_smooth = minus_dm.ewm(alpha=1 / period, adjust=False).mean()
+
+    plus_di = 100 * (plus_dm_smooth / tr_smooth.replace(0, np.nan))
+    minus_di = 100 * (minus_dm_smooth / tr_smooth.replace(0, np.nan))
+    dx = (100 * (plus_di - minus_di).abs() / (plus_di + minus_di).replace(0, np.nan)).fillna(0.0)
+    return dx.ewm(alpha=1 / period, adjust=False).mean()
 
 
 def apply_regime_filter(
@@ -127,13 +164,14 @@ def apply_regime_filter(
         ok = pd.Series(True, index=df.index)
         return long_signal, short_signal, ok
 
+    u_series = compute_u_series(df, span=signal_cfg.span)
+    u_low_q = u_series.rolling(
+        regime_cfg.u_window,
+        min_periods=regime_cfg.u_min_periods,
+    ).quantile(regime_cfg.u_compress_quantile)
+    compress_now = (u_series <= u_low_q).fillna(False)
+
     if regime_cfg.mode == "u-compress":
-        u_series = compute_u_series(df, span=signal_cfg.span)
-        u_low_q = u_series.rolling(
-            regime_cfg.u_window,
-            min_periods=regime_cfg.u_min_periods,
-        ).quantile(regime_cfg.u_compress_quantile)
-        compress_now = (u_series <= u_low_q).fillna(False)
         compress_ratio_recent = (
             compress_now.shift(1)
             .rolling(regime_cfg.u_compress_lookback, min_periods=1)
@@ -143,12 +181,6 @@ def apply_regime_filter(
         return (long_signal & regime_ok), (short_signal & regime_ok), regime_ok
 
     if regime_cfg.mode == "u-breakout":
-        u_series = compute_u_series(df, span=signal_cfg.span)
-        u_low_q = u_series.rolling(
-            regime_cfg.u_window,
-            min_periods=regime_cfg.u_min_periods,
-        ).quantile(regime_cfg.u_compress_quantile)
-        compress_now = (u_series <= u_low_q).fillna(False)
         just_left_compress = (~compress_now) & compress_now.shift(1).fillna(False)
         regime_ok = (
             just_left_compress.shift(1)
@@ -181,8 +213,10 @@ def apply_trend_direction_filter(
     if trend_cfg.slope_eps_mode == "fixed":
         eps_series = pd.Series(trend_cfg.slope_eps, index=df.index)
     elif trend_cfg.slope_eps_mode == "sigma":
-        # Price-diff sigma keeps units aligned with slope (price per bar).
-        sigma = close.diff().rolling(trend_cfg.slope_eps_window, min_periods=trend_cfg.slope_eps_window).std()
+        sigma = close.diff().rolling(
+            trend_cfg.slope_eps_window,
+            min_periods=trend_cfg.slope_eps_window,
+        ).std()
         eps_series = trend_cfg.slope_eps_k * sigma
     elif trend_cfg.slope_eps_mode == "atr":
         prev_close = close.shift(1)
@@ -226,6 +260,8 @@ def run_backtest(
     long_signal: pd.Series,
     short_signal: pd.Series,
     cfg: BacktestConfig,
+    adaptive_adx_cfg: AdaptiveAdxConfig,
+    adx_series: pd.Series | None,
 ) -> pd.DataFrame:
     o = df["open"]
     h = df["high"]
@@ -235,25 +271,39 @@ def run_backtest(
     entry = np.nan
     sl = np.nan
     tp = np.nan
+    position_size = 1.0
+    tp_pips_used = cfg.tp_pips
+    adx_at_entry = np.nan
     entry_time = None
     side = ""
     trade_rows: list[dict[str, float | str | pd.Timestamp]] = []
 
     for i in range(len(df) - 1):
         if position == 0:
+            adx_now = float(adx_series.iloc[i]) if adx_series is not None else np.nan
+            position_size = 1.0
+            tp_pips_used = cfg.tp_pips
+            if adaptive_adx_cfg.enabled and not np.isnan(adx_now):
+                if adx_now < adaptive_adx_cfg.adx_low_th:
+                    position_size = adaptive_adx_cfg.low_adx_size
+                if adx_now > adaptive_adx_cfg.adx_high_th:
+                    tp_pips_used = cfg.tp_pips * adaptive_adx_cfg.high_adx_tp_boost
+
             if long_signal.iloc[i]:
                 position = 1
                 entry = o.iloc[i + 1] + cfg.spread / 2
                 sl = entry - cfg.sl_pips * cfg.pip_size
-                tp = entry + cfg.tp_pips * cfg.pip_size
+                tp = entry + tp_pips_used * cfg.pip_size
                 entry_time = df.index[i + 1]
+                adx_at_entry = adx_now
                 side = "long"
             elif short_signal.iloc[i]:
                 position = -1
                 entry = o.iloc[i + 1] - cfg.spread / 2
                 sl = entry + cfg.sl_pips * cfg.pip_size
-                tp = entry - cfg.tp_pips * cfg.pip_size
+                tp = entry - tp_pips_used * cfg.pip_size
                 entry_time = df.index[i + 1]
+                adx_at_entry = adx_now
                 side = "short"
 
         if position != 0:
@@ -278,16 +328,19 @@ def run_backtest(
                     exit_reason = "tp"
 
             if exit_price is not None:
-                pnl = (exit_price - entry) * position
+                pnl = (exit_price - entry) * position * position_size
                 trade_rows.append(
                     {
                         "entry_time": entry_time,
                         "exit_time": df.index[i + 1],
                         "side": side,
+                        "size": float(position_size),
+                        "adx_at_entry": float(adx_at_entry) if not np.isnan(adx_at_entry) else np.nan,
                         "entry_price": float(entry),
                         "exit_price": float(exit_price),
                         "sl_price": float(sl),
                         "tp_price": float(tp),
+                        "tp_pips_used": float(tp_pips_used),
                         "exit_reason": exit_reason,
                         "pnl_price": float(pnl),
                         "pnl_pips": float(pnl / cfg.pip_size),
@@ -295,6 +348,11 @@ def run_backtest(
                 )
                 position = 0
                 entry = np.nan
+                sl = np.nan
+                tp = np.nan
+                position_size = 1.0
+                tp_pips_used = cfg.tp_pips
+                adx_at_entry = np.nan
                 entry_time = None
                 side = ""
 
@@ -338,6 +396,7 @@ def print_run_config(
     backtest_cfg: BacktestConfig,
     regime_cfg: RegimeFilterConfig,
     trend_cfg: TrendDirectionConfig,
+    adaptive_adx_cfg: AdaptiveAdxConfig,
 ) -> None:
     print("Run config:")
     print(f"  csv={csv_path}")
@@ -379,6 +438,7 @@ def print_run_config(
             f" u_compress_quantile={regime_cfg.u_compress_quantile},"
             f" u_breakout_window={regime_cfg.u_breakout_window}"
         )
+
     print(f"  trend_filter={trend_cfg.mode}")
     if trend_cfg.mode == "price-ma":
         print(
@@ -408,197 +468,70 @@ def print_run_config(
             f" atr_period={trend_cfg.atr_period}"
         )
 
+    print(f"  adaptive_adx={adaptive_adx_cfg.enabled}")
+    if adaptive_adx_cfg.enabled:
+        print(
+            "  adaptive:"
+            f" adx_period={adaptive_adx_cfg.adx_period},"
+            f" adx_low_th={adaptive_adx_cfg.adx_low_th},"
+            f" adx_high_th={adaptive_adx_cfg.adx_high_th},"
+            f" low_adx_size={adaptive_adx_cfg.low_adx_size},"
+            f" high_adx_tp_boost={adaptive_adx_cfg.high_adx_tp_boost}"
+        )
+
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Run signal generation and simple backtest.")
-    parser.add_argument(
-        "--csv",
-        default=DEFAULT_CSV_PATH,
-        help=f"Path to OHLCV CSV (default: {DEFAULT_CSV_PATH})",
-    )
-    parser.add_argument(
-        "--trades-out",
-        default=None,
-        help="Path to output trade history CSV (default: <input_stem>_trades.csv)",
-    )
-    parser.add_argument(
-        "--pip-size",
-        type=float,
-        default=DEFAULT_BACKTEST_CONFIG.pip_size,
-        help=f"Pip size of the instrument (default: {DEFAULT_BACKTEST_CONFIG.pip_size})",
-    )
-    parser.add_argument(
-        "--spread-pips",
-        type=float,
-        default=DEFAULT_BACKTEST_CONFIG.spread_pips,
-        help=f"Spread in pips (default: {DEFAULT_BACKTEST_CONFIG.spread_pips})",
-    )
-    parser.add_argument(
-        "--sl-pips",
-        type=float,
-        default=DEFAULT_BACKTEST_CONFIG.sl_pips,
-        help=f"Stop-loss in pips (default: {DEFAULT_BACKTEST_CONFIG.sl_pips})",
-    )
-    parser.add_argument(
-        "--tp-pips",
-        type=float,
-        default=DEFAULT_BACKTEST_CONFIG.tp_pips,
-        help=f"Take-profit in pips (default: {DEFAULT_BACKTEST_CONFIG.tp_pips})",
-    )
-    parser.add_argument(
-        "--side",
-        choices=["both", "long", "short"],
-        default="both",
-        help="Trade side selection (default: both)",
-    )
-    parser.add_argument(
-        "--span",
-        type=int,
-        default=DEFAULT_SIGNAL_CONFIG.span,
-        help=f"EWMA span for variance estimation (default: {DEFAULT_SIGNAL_CONFIG.span})",
-    )
-    parser.add_argument(
-        "--qwin",
-        type=int,
-        default=DEFAULT_SIGNAL_CONFIG.qwin,
-        help=f"Rolling window for overheat quantile (default: {DEFAULT_SIGNAL_CONFIG.qwin})",
-    )
-    parser.add_argument(
-        "--quantile",
-        type=float,
-        default=DEFAULT_SIGNAL_CONFIG.quantile,
-        help=f"Overheat quantile threshold (default: {DEFAULT_SIGNAL_CONFIG.quantile})",
-    )
-    parser.add_argument(
-        "--min-periods",
-        type=int,
-        default=DEFAULT_SIGNAL_CONFIG.min_periods,
-        help=f"Min periods for overheat rolling quantile (default: {DEFAULT_SIGNAL_CONFIG.min_periods})",
-    )
-    parser.add_argument(
-        "--min-body-ratio",
-        type=float,
-        default=DEFAULT_SIGNAL_CONFIG.min_body_ratio,
-        help=f"Minimum body/range ratio filter (default: {DEFAULT_SIGNAL_CONFIG.min_body_ratio})",
-    )
-    parser.add_argument(
-        "--long-close-pos-max",
-        type=float,
-        default=DEFAULT_SIGNAL_CONFIG.long_close_pos_max,
-        help=f"Long signal close-position upper bound (default: {DEFAULT_SIGNAL_CONFIG.long_close_pos_max})",
-    )
-    parser.add_argument(
-        "--short-close-pos-min",
-        type=float,
-        default=DEFAULT_SIGNAL_CONFIG.short_close_pos_min,
-        help=f"Short signal close-position lower bound (default: {DEFAULT_SIGNAL_CONFIG.short_close_pos_min})",
-    )
-    parser.add_argument(
-        "--trend-filter",
-        choices=["none", "price-ma", "ma-slope", "ma-slope-band"],
-        default=DEFAULT_TREND_CONFIG.mode,
-        help=f"Trend direction filter mode (default: {DEFAULT_TREND_CONFIG.mode})",
-    )
-    parser.add_argument(
-        "--trend-ma-window",
-        type=int,
-        default=DEFAULT_TREND_CONFIG.ma_window,
-        help=f"MA window used by trend filter (default: {DEFAULT_TREND_CONFIG.ma_window})",
-    )
-    parser.add_argument(
-        "--trend-neutral-band",
-        type=float,
-        default=DEFAULT_TREND_CONFIG.neutral_band,
-        help="Neutral band ratio around MA for price-ma mode "
-        f"(default: {DEFAULT_TREND_CONFIG.neutral_band})",
-    )
-    parser.add_argument(
-        "--trend-slope-eps",
-        type=float,
-        default=DEFAULT_TREND_CONFIG.slope_eps,
-        help=f"Slope epsilon for ma-slope mode (default: {DEFAULT_TREND_CONFIG.slope_eps})",
-    )
-    parser.add_argument(
-        "--trend-slope-eps-mode",
-        choices=["fixed", "sigma", "atr"],
-        default=DEFAULT_TREND_CONFIG.slope_eps_mode,
-        help=f"Slope epsilon mode for ma-slope modes (default: {DEFAULT_TREND_CONFIG.slope_eps_mode})",
-    )
-    parser.add_argument(
-        "--trend-slope-eps-k",
-        type=float,
-        default=DEFAULT_TREND_CONFIG.slope_eps_k,
-        help=f"Multiplier k for sigma/atr epsilon mode (default: {DEFAULT_TREND_CONFIG.slope_eps_k})",
-    )
-    parser.add_argument(
-        "--trend-slope-eps-window",
-        type=int,
-        default=DEFAULT_TREND_CONFIG.slope_eps_window,
-        help=f"Rolling window for sigma epsilon mode (default: {DEFAULT_TREND_CONFIG.slope_eps_window})",
-    )
-    parser.add_argument(
-        "--trend-atr-period",
-        type=int,
-        default=DEFAULT_TREND_CONFIG.atr_period,
-        help=f"ATR period for atr epsilon mode (default: {DEFAULT_TREND_CONFIG.atr_period})",
-    )
-    parser.add_argument(
-        "--regime-filter",
-        choices=["none", "u-compress", "u-breakout"],
-        default=DEFAULT_REGIME_CONFIG.mode,
-        help=f"Regime filter mode (default: {DEFAULT_REGIME_CONFIG.mode})",
-    )
-    parser.add_argument(
-        "--u-window",
-        type=int,
-        default=DEFAULT_REGIME_CONFIG.u_window,
-        help=f"Rolling window for u-compression filter (default: {DEFAULT_REGIME_CONFIG.u_window})",
-    )
-    parser.add_argument(
-        "--u-min-periods",
-        type=int,
-        default=DEFAULT_REGIME_CONFIG.u_min_periods,
-        help=f"Min periods for rolling quantile in u filter (default: {DEFAULT_REGIME_CONFIG.u_min_periods})",
-    )
-    parser.add_argument(
-        "--u-compress-quantile",
-        type=float,
-        default=DEFAULT_REGIME_CONFIG.u_compress_quantile,
-        help="Allow entries only when u <= rolling quantile(u) "
-        f"(default: {DEFAULT_REGIME_CONFIG.u_compress_quantile})",
-    )
-    parser.add_argument(
-        "--u-compress-lookback",
-        type=int,
-        default=DEFAULT_REGIME_CONFIG.u_compress_lookback,
-        help="Require compression observed within this many bars "
-        f"(default: {DEFAULT_REGIME_CONFIG.u_compress_lookback})",
-    )
-    parser.add_argument(
-        "--u-compress-min-ratio",
-        type=float,
-        default=DEFAULT_REGIME_CONFIG.u_compress_min_ratio,
-        help="Min compression ratio in lookback window "
-        f"(default: {DEFAULT_REGIME_CONFIG.u_compress_min_ratio})",
-    )
-    parser.add_argument(
-        "--u-breakout-window",
-        type=int,
-        default=DEFAULT_REGIME_CONFIG.u_breakout_window,
-        help="Allow entries only within this many bars after leaving compression "
-        f"(default: {DEFAULT_REGIME_CONFIG.u_breakout_window})",
-    )
+    parser.add_argument("--csv", default=DEFAULT_CSV_PATH, help=f"Path to OHLCV CSV (default: {DEFAULT_CSV_PATH})")
+    parser.add_argument("--trades-out", default=None, help="Path to output trade history CSV (default: <input_stem>_trades.csv)")
+
+    parser.add_argument("--pip-size", type=float, default=DEFAULT_BACKTEST_CONFIG.pip_size, help=f"Pip size of the instrument (default: {DEFAULT_BACKTEST_CONFIG.pip_size})")
+    parser.add_argument("--spread-pips", type=float, default=DEFAULT_BACKTEST_CONFIG.spread_pips, help=f"Spread in pips (default: {DEFAULT_BACKTEST_CONFIG.spread_pips})")
+    parser.add_argument("--sl-pips", type=float, default=DEFAULT_BACKTEST_CONFIG.sl_pips, help=f"Stop-loss in pips (default: {DEFAULT_BACKTEST_CONFIG.sl_pips})")
+    parser.add_argument("--tp-pips", type=float, default=DEFAULT_BACKTEST_CONFIG.tp_pips, help=f"Take-profit in pips (default: {DEFAULT_BACKTEST_CONFIG.tp_pips})")
+
+    parser.add_argument("--side", choices=["both", "long", "short"], default="both", help="Trade side selection (default: both)")
+
+    parser.add_argument("--span", type=int, default=DEFAULT_SIGNAL_CONFIG.span, help=f"EWMA span for variance estimation (default: {DEFAULT_SIGNAL_CONFIG.span})")
+    parser.add_argument("--qwin", type=int, default=DEFAULT_SIGNAL_CONFIG.qwin, help=f"Rolling window for overheat quantile (default: {DEFAULT_SIGNAL_CONFIG.qwin})")
+    parser.add_argument("--quantile", type=float, default=DEFAULT_SIGNAL_CONFIG.quantile, help=f"Overheat quantile threshold (default: {DEFAULT_SIGNAL_CONFIG.quantile})")
+    parser.add_argument("--min-periods", type=int, default=DEFAULT_SIGNAL_CONFIG.min_periods, help=f"Min periods for overheat rolling quantile (default: {DEFAULT_SIGNAL_CONFIG.min_periods})")
+    parser.add_argument("--min-body-ratio", type=float, default=DEFAULT_SIGNAL_CONFIG.min_body_ratio, help=f"Minimum body/range ratio filter (default: {DEFAULT_SIGNAL_CONFIG.min_body_ratio})")
+    parser.add_argument("--long-close-pos-max", type=float, default=DEFAULT_SIGNAL_CONFIG.long_close_pos_max, help=f"Long signal close-position upper bound (default: {DEFAULT_SIGNAL_CONFIG.long_close_pos_max})")
+    parser.add_argument("--short-close-pos-min", type=float, default=DEFAULT_SIGNAL_CONFIG.short_close_pos_min, help=f"Short signal close-position lower bound (default: {DEFAULT_SIGNAL_CONFIG.short_close_pos_min})")
+
+    parser.add_argument("--trend-filter", choices=["none", "price-ma", "ma-slope", "ma-slope-band"], default=DEFAULT_TREND_CONFIG.mode, help=f"Trend direction filter mode (default: {DEFAULT_TREND_CONFIG.mode})")
+    parser.add_argument("--trend-ma-window", type=int, default=DEFAULT_TREND_CONFIG.ma_window, help=f"MA window used by trend filter (default: {DEFAULT_TREND_CONFIG.ma_window})")
+    parser.add_argument("--trend-neutral-band", type=float, default=DEFAULT_TREND_CONFIG.neutral_band, help=f"Neutral band ratio around MA for price-ma/mixed mode (default: {DEFAULT_TREND_CONFIG.neutral_band})")
+    parser.add_argument("--trend-slope-eps", type=float, default=DEFAULT_TREND_CONFIG.slope_eps, help=f"Slope epsilon for fixed mode (default: {DEFAULT_TREND_CONFIG.slope_eps})")
+    parser.add_argument("--trend-slope-eps-mode", choices=["fixed", "sigma", "atr"], default=DEFAULT_TREND_CONFIG.slope_eps_mode, help=f"Slope epsilon mode for ma-slope modes (default: {DEFAULT_TREND_CONFIG.slope_eps_mode})")
+    parser.add_argument("--trend-slope-eps-k", type=float, default=DEFAULT_TREND_CONFIG.slope_eps_k, help=f"Multiplier k for sigma/atr epsilon mode (default: {DEFAULT_TREND_CONFIG.slope_eps_k})")
+    parser.add_argument("--trend-slope-eps-window", type=int, default=DEFAULT_TREND_CONFIG.slope_eps_window, help=f"Rolling window for sigma epsilon mode (default: {DEFAULT_TREND_CONFIG.slope_eps_window})")
+    parser.add_argument("--trend-atr-period", type=int, default=DEFAULT_TREND_CONFIG.atr_period, help=f"ATR period for atr epsilon mode (default: {DEFAULT_TREND_CONFIG.atr_period})")
+
+    parser.add_argument("--regime-filter", choices=["none", "u-compress", "u-breakout"], default=DEFAULT_REGIME_CONFIG.mode, help=f"Regime filter mode (default: {DEFAULT_REGIME_CONFIG.mode})")
+    parser.add_argument("--u-window", type=int, default=DEFAULT_REGIME_CONFIG.u_window, help=f"Rolling window for u-compression filter (default: {DEFAULT_REGIME_CONFIG.u_window})")
+    parser.add_argument("--u-min-periods", type=int, default=DEFAULT_REGIME_CONFIG.u_min_periods, help=f"Min periods for rolling quantile in u filter (default: {DEFAULT_REGIME_CONFIG.u_min_periods})")
+    parser.add_argument("--u-compress-quantile", type=float, default=DEFAULT_REGIME_CONFIG.u_compress_quantile, help=f"Compression quantile in u filter (default: {DEFAULT_REGIME_CONFIG.u_compress_quantile})")
+    parser.add_argument("--u-compress-lookback", type=int, default=DEFAULT_REGIME_CONFIG.u_compress_lookback, help=f"Compression lookback in bars for u-compress mode (default: {DEFAULT_REGIME_CONFIG.u_compress_lookback})")
+    parser.add_argument("--u-compress-min-ratio", type=float, default=DEFAULT_REGIME_CONFIG.u_compress_min_ratio, help=f"Compression min ratio in lookback for u-compress mode (default: {DEFAULT_REGIME_CONFIG.u_compress_min_ratio})")
+    parser.add_argument("--u-breakout-window", type=int, default=DEFAULT_REGIME_CONFIG.u_breakout_window, help=f"Bars allowed after leaving compression for u-breakout mode (default: {DEFAULT_REGIME_CONFIG.u_breakout_window})")
+
+    parser.add_argument("--adaptive-adx", action="store_true", help="Enable ADX-based adaptive sizing/TP")
+    parser.add_argument("--adx-period", type=int, default=DEFAULT_ADAPTIVE_ADX_CONFIG.adx_period, help=f"ADX period for adaptive mode (default: {DEFAULT_ADAPTIVE_ADX_CONFIG.adx_period})")
+    parser.add_argument("--adx-low-th", type=float, default=DEFAULT_ADAPTIVE_ADX_CONFIG.adx_low_th, help=f"Low ADX threshold for size reduction (default: {DEFAULT_ADAPTIVE_ADX_CONFIG.adx_low_th})")
+    parser.add_argument("--adx-high-th", type=float, default=DEFAULT_ADAPTIVE_ADX_CONFIG.adx_high_th, help=f"High ADX threshold for TP boost (default: {DEFAULT_ADAPTIVE_ADX_CONFIG.adx_high_th})")
+    parser.add_argument("--low-adx-size", type=float, default=DEFAULT_ADAPTIVE_ADX_CONFIG.low_adx_size, help=f"Position size multiplier when ADX < low threshold (default: {DEFAULT_ADAPTIVE_ADX_CONFIG.low_adx_size})")
+    parser.add_argument("--high-adx-tp-boost", type=float, default=DEFAULT_ADAPTIVE_ADX_CONFIG.high_adx_tp_boost, help=f"TP multiplier when ADX > high threshold (default: {DEFAULT_ADAPTIVE_ADX_CONFIG.high_adx_tp_boost})")
+
     return parser.parse_args()
 
 
 def main() -> None:
     args = parse_args()
     csv_path = Path(args.csv)
-    trades_out = Path(args.trades_out) if args.trades_out else csv_path.with_name(
-        f"{csv_path.stem}_trades.csv"
-    )
+    trades_out = Path(args.trades_out) if args.trades_out else csv_path.with_name(f"{csv_path.stem}_trades.csv")
 
-    df = load_ohlc(args.csv)
     signal_cfg = SignalConfig(
         span=args.span,
         qwin=args.qwin,
@@ -614,15 +547,6 @@ def main() -> None:
         sl_pips=args.sl_pips,
         tp_pips=args.tp_pips,
     )
-    regime_cfg = RegimeFilterConfig(
-        mode=args.regime_filter,
-        u_window=args.u_window,
-        u_min_periods=args.u_min_periods,
-        u_compress_quantile=args.u_compress_quantile,
-        u_compress_lookback=args.u_compress_lookback,
-        u_compress_min_ratio=args.u_compress_min_ratio,
-        u_breakout_window=args.u_breakout_window,
-    )
     trend_cfg = TrendDirectionConfig(
         mode=args.trend_filter,
         ma_window=args.trend_ma_window,
@@ -633,6 +557,29 @@ def main() -> None:
         slope_eps_window=args.trend_slope_eps_window,
         atr_period=args.trend_atr_period,
     )
+    regime_cfg = RegimeFilterConfig(
+        mode=args.regime_filter,
+        u_window=args.u_window,
+        u_min_periods=args.u_min_periods,
+        u_compress_quantile=args.u_compress_quantile,
+        u_compress_lookback=args.u_compress_lookback,
+        u_compress_min_ratio=args.u_compress_min_ratio,
+        u_breakout_window=args.u_breakout_window,
+    )
+    adaptive_adx_cfg = AdaptiveAdxConfig(
+        enabled=args.adaptive_adx,
+        adx_period=args.adx_period,
+        adx_low_th=args.adx_low_th,
+        adx_high_th=args.adx_high_th,
+        low_adx_size=args.low_adx_size,
+        high_adx_tp_boost=args.high_adx_tp_boost,
+    )
+
+    if adaptive_adx_cfg.adx_low_th >= adaptive_adx_cfg.adx_high_th:
+        raise ValueError("--adx-low-th must be smaller than --adx-high-th")
+
+    df = load_ohlc(args.csv)
+
     print_run_config(
         csv_path=csv_path,
         trades_out=trades_out,
@@ -641,6 +588,7 @@ def main() -> None:
         backtest_cfg=backtest_cfg,
         regime_cfg=regime_cfg,
         trend_cfg=trend_cfg,
+        adaptive_adx_cfg=adaptive_adx_cfg,
     )
 
     raw_long_signal, raw_short_signal = build_signals(df, signal_cfg)
@@ -657,16 +605,28 @@ def main() -> None:
         short_signal=short_signal,
         trend_cfg=trend_cfg,
     )
+
     if args.side == "long":
         short_signal = pd.Series(False, index=short_signal.index)
     elif args.side == "short":
         long_signal = pd.Series(False, index=long_signal.index)
 
-    trades = run_backtest(df, long_signal, short_signal, backtest_cfg)
+    adx_series = compute_adx(df, adaptive_adx_cfg.adx_period) if adaptive_adx_cfg.enabled else None
+
+    trades = run_backtest(
+        df=df,
+        long_signal=long_signal,
+        short_signal=short_signal,
+        cfg=backtest_cfg,
+        adaptive_adx_cfg=adaptive_adx_cfg,
+        adx_series=adx_series,
+    )
     trades.to_csv(trades_out, index=False)
+
     print(f"Trade history written to: {trades_out}")
     if args.side != "both":
         print(f"Side mode: {args.side}")
+
     if regime_cfg.mode != "none":
         blocked = int((~regime_ok).sum())
         if regime_cfg.mode == "u-compress":
@@ -674,22 +634,23 @@ def main() -> None:
                 f"Regime filter: {regime_cfg.mode} "
                 f"(u_window={regime_cfg.u_window}, compress_q={regime_cfg.u_compress_quantile}, "
                 f"lookback={regime_cfg.u_compress_lookback}, min_ratio={regime_cfg.u_compress_min_ratio}) "
-                f"blocked bars: {blocked}",
+                f"blocked bars: {blocked}"
             )
         else:
             print(
                 f"Regime filter: {regime_cfg.mode} "
                 f"(u_window={regime_cfg.u_window}, compress_q={regime_cfg.u_compress_quantile}, "
                 f"breakout_window={regime_cfg.u_breakout_window}) "
-                f"blocked bars: {blocked}",
+                f"blocked bars: {blocked}"
             )
+
     if trend_cfg.mode != "none":
         trend_blocked = int((~trend_ok).sum())
         if trend_cfg.mode == "price-ma":
             print(
                 f"Trend filter: {trend_cfg.mode} "
                 f"(ma_window={trend_cfg.ma_window}, neutral_band={trend_cfg.neutral_band}) "
-                f"blocked bars: {trend_blocked}",
+                f"blocked bars: {trend_blocked}"
             )
         elif trend_cfg.mode == "ma-slope":
             print(
@@ -697,7 +658,7 @@ def main() -> None:
                 f"(ma_window={trend_cfg.ma_window}, slope_eps={trend_cfg.slope_eps}, "
                 f"slope_eps_mode={trend_cfg.slope_eps_mode}, slope_eps_k={trend_cfg.slope_eps_k}, "
                 f"slope_eps_window={trend_cfg.slope_eps_window}, atr_period={trend_cfg.atr_period}) "
-                f"blocked bars: {trend_blocked}",
+                f"blocked bars: {trend_blocked}"
             )
         else:
             print(
@@ -706,8 +667,19 @@ def main() -> None:
                 f"neutral_band={trend_cfg.neutral_band}, slope_eps_mode={trend_cfg.slope_eps_mode}, "
                 f"slope_eps_k={trend_cfg.slope_eps_k}, slope_eps_window={trend_cfg.slope_eps_window}, "
                 f"atr_period={trend_cfg.atr_period}) "
-                f"blocked bars: {trend_blocked}",
+                f"blocked bars: {trend_blocked}"
             )
+
+    if adaptive_adx_cfg.enabled:
+        print(
+            "Adaptive ADX: "
+            f"period={adaptive_adx_cfg.adx_period}, "
+            f"low_th={adaptive_adx_cfg.adx_low_th}, "
+            f"high_th={adaptive_adx_cfg.adx_high_th}, "
+            f"low_size={adaptive_adx_cfg.low_adx_size}, "
+            f"high_tp_boost={adaptive_adx_cfg.high_adx_tp_boost}"
+        )
+
     print_summary(long_signal, short_signal, trades)
 
 
