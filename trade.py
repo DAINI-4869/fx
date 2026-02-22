@@ -67,11 +67,19 @@ class AdaptiveAdxConfig:
     high_adx_tp_boost: float = 1.2
 
 
+@dataclass(frozen=True)
+class LossBrakeConfig:
+    enabled: bool = True
+    loss_streak_trigger: int = 3
+    skip_entries_after_trigger: int = 2
+
+
 DEFAULT_SIGNAL_CONFIG = SignalConfig()
 DEFAULT_REGIME_CONFIG = RegimeFilterConfig()
 DEFAULT_TREND_CONFIG = TrendDirectionConfig()
 DEFAULT_BACKTEST_CONFIG = BacktestConfig()
 DEFAULT_ADAPTIVE_ADX_CONFIG = AdaptiveAdxConfig()
+DEFAULT_LOSS_BRAKE_CONFIG = LossBrakeConfig()
 
 
 def load_ohlc(path: str) -> pd.DataFrame:
@@ -261,6 +269,7 @@ def run_backtest(
     short_signal: pd.Series,
     cfg: BacktestConfig,
     adaptive_adx_cfg: AdaptiveAdxConfig,
+    loss_brake_cfg: LossBrakeConfig,
     adx_series: pd.Series | None,
 ) -> pd.DataFrame:
     o = df["open"]
@@ -276,10 +285,17 @@ def run_backtest(
     adx_at_entry = np.nan
     entry_time = None
     side = ""
+    consecutive_losses = 0
+    entry_cooldown_remaining = 0
     trade_rows: list[dict[str, float | str | pd.Timestamp]] = []
 
     for i in range(len(df) - 1):
         if position == 0:
+            signal_present = bool(long_signal.iloc[i] or short_signal.iloc[i])
+            if loss_brake_cfg.enabled and entry_cooldown_remaining > 0 and signal_present:
+                entry_cooldown_remaining -= 1
+                continue
+
             adx_now = float(adx_series.iloc[i]) if adx_series is not None else np.nan
             position_size = 1.0
             tp_pips_used = cfg.tp_pips
@@ -329,6 +345,7 @@ def run_backtest(
 
             if exit_price is not None:
                 pnl = (exit_price - entry) * position * position_size
+                is_loss = pnl < 0
                 trade_rows.append(
                     {
                         "entry_time": entry_time,
@@ -355,6 +372,15 @@ def run_backtest(
                 adx_at_entry = np.nan
                 entry_time = None
                 side = ""
+
+                if loss_brake_cfg.enabled:
+                    if is_loss:
+                        consecutive_losses += 1
+                    else:
+                        consecutive_losses = 0
+                    if consecutive_losses >= loss_brake_cfg.loss_streak_trigger:
+                        entry_cooldown_remaining = loss_brake_cfg.skip_entries_after_trigger
+                        consecutive_losses = 0
 
     return pd.DataFrame(trade_rows)
 
@@ -397,6 +423,7 @@ def print_run_config(
     regime_cfg: RegimeFilterConfig,
     trend_cfg: TrendDirectionConfig,
     adaptive_adx_cfg: AdaptiveAdxConfig,
+    loss_brake_cfg: LossBrakeConfig,
 ) -> None:
     print("Run config:")
     print(f"  csv={csv_path}")
@@ -478,6 +505,13 @@ def print_run_config(
             f" low_adx_size={adaptive_adx_cfg.low_adx_size},"
             f" high_adx_tp_boost={adaptive_adx_cfg.high_adx_tp_boost}"
         )
+    print(f"  loss_brake={loss_brake_cfg.enabled}")
+    if loss_brake_cfg.enabled:
+        print(
+            "  loss_brake_cfg:"
+            f" loss_streak_trigger={loss_brake_cfg.loss_streak_trigger},"
+            f" skip_entries_after_trigger={loss_brake_cfg.skip_entries_after_trigger}"
+        )
 
 
 def parse_args() -> argparse.Namespace:
@@ -529,6 +563,27 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--adx-high-th", type=float, default=DEFAULT_ADAPTIVE_ADX_CONFIG.adx_high_th, help=f"High ADX threshold for TP boost (default: {DEFAULT_ADAPTIVE_ADX_CONFIG.adx_high_th})")
     parser.add_argument("--low-adx-size", type=float, default=DEFAULT_ADAPTIVE_ADX_CONFIG.low_adx_size, help=f"Position size multiplier when ADX < low threshold (default: {DEFAULT_ADAPTIVE_ADX_CONFIG.low_adx_size})")
     parser.add_argument("--high-adx-tp-boost", type=float, default=DEFAULT_ADAPTIVE_ADX_CONFIG.high_adx_tp_boost, help=f"TP multiplier when ADX > high threshold (default: {DEFAULT_ADAPTIVE_ADX_CONFIG.high_adx_tp_boost})")
+    parser.add_argument(
+        "--loss-brake",
+        action=argparse.BooleanOptionalAction,
+        default=DEFAULT_LOSS_BRAKE_CONFIG.enabled,
+        help="Enable/disable loss streak brake "
+        f"(default: {DEFAULT_LOSS_BRAKE_CONFIG.enabled})",
+    )
+    parser.add_argument(
+        "--loss-streak-trigger",
+        type=int,
+        default=DEFAULT_LOSS_BRAKE_CONFIG.loss_streak_trigger,
+        help="Trigger brake after this many consecutive losses "
+        f"(default: {DEFAULT_LOSS_BRAKE_CONFIG.loss_streak_trigger})",
+    )
+    parser.add_argument(
+        "--skip-entries-after-trigger",
+        type=int,
+        default=DEFAULT_LOSS_BRAKE_CONFIG.skip_entries_after_trigger,
+        help="Skip this many next entry opportunities after brake trigger "
+        f"(default: {DEFAULT_LOSS_BRAKE_CONFIG.skip_entries_after_trigger})",
+    )
 
     return parser.parse_args()
 
@@ -580,9 +635,18 @@ def main() -> None:
         low_adx_size=args.low_adx_size,
         high_adx_tp_boost=args.high_adx_tp_boost,
     )
+    loss_brake_cfg = LossBrakeConfig(
+        enabled=args.loss_brake,
+        loss_streak_trigger=args.loss_streak_trigger,
+        skip_entries_after_trigger=args.skip_entries_after_trigger,
+    )
 
     if adaptive_adx_cfg.adx_low_th >= adaptive_adx_cfg.adx_high_th:
         raise ValueError("--adx-low-th must be smaller than --adx-high-th")
+    if loss_brake_cfg.loss_streak_trigger <= 0:
+        raise ValueError("--loss-streak-trigger must be > 0")
+    if loss_brake_cfg.skip_entries_after_trigger < 0:
+        raise ValueError("--skip-entries-after-trigger must be >= 0")
 
     df = load_ohlc(args.csv)
 
@@ -595,6 +659,7 @@ def main() -> None:
         regime_cfg=regime_cfg,
         trend_cfg=trend_cfg,
         adaptive_adx_cfg=adaptive_adx_cfg,
+        loss_brake_cfg=loss_brake_cfg,
     )
 
     raw_long_signal, raw_short_signal = build_signals(df, signal_cfg)
@@ -625,6 +690,7 @@ def main() -> None:
         short_signal=short_signal,
         cfg=backtest_cfg,
         adaptive_adx_cfg=adaptive_adx_cfg,
+        loss_brake_cfg=loss_brake_cfg,
         adx_series=adx_series,
     )
     trades.to_csv(trades_out, index=False)
@@ -684,6 +750,12 @@ def main() -> None:
             f"high_th={adaptive_adx_cfg.adx_high_th}, "
             f"low_size={adaptive_adx_cfg.low_adx_size}, "
             f"high_tp_boost={adaptive_adx_cfg.high_adx_tp_boost}"
+        )
+    if loss_brake_cfg.enabled:
+        print(
+            "Loss Brake: "
+            f"trigger={loss_brake_cfg.loss_streak_trigger}, "
+            f"skip_entries={loss_brake_cfg.skip_entries_after_trigger}"
         )
 
     print_summary(long_signal, short_signal, trades)
