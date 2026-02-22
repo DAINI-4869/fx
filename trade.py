@@ -7,6 +7,9 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+SUMMARY_DECIMALS = 6
+DEFAULT_CSV_PATH = "USDJPY_5m_1m.csv"
+
 
 @dataclass(frozen=True)
 class SignalConfig:
@@ -40,6 +43,11 @@ class BacktestConfig:
     @property
     def spread(self) -> float:
         return self.spread_pips * self.pip_size
+
+
+DEFAULT_SIGNAL_CONFIG = SignalConfig()
+DEFAULT_REGIME_CONFIG = RegimeFilterConfig()
+DEFAULT_BACKTEST_CONFIG = BacktestConfig()
 
 
 def load_ohlc(path: str) -> pd.DataFrame:
@@ -222,8 +230,10 @@ def run_backtest(
 
 
 def print_summary(long_signal: pd.Series, short_signal: pd.Series, trades: pd.DataFrame) -> None:
-    print("Long signals:", int(long_signal.sum()))
-    print("Short signals:", int(short_signal.sum()))
+    long_count = int(long_signal.sum())
+    short_count = int(short_signal.sum())
+    print("Long signals:", long_count)
+    print("Short signals:", short_count)
 
     if trades.empty:
         print("No trades.")
@@ -237,18 +247,70 @@ def print_summary(long_signal: pd.Series, short_signal: pd.Series, trades: pd.Da
     gross_loss = float(abs(losses.sum()))
     profit_factor = np.inf if gross_loss == 0 else gross_profit / gross_loss
 
-    print("Trades:", len(pnls))
-    print("Win rate:", win_rate)
-    print("Profit factor:", profit_factor)
-    print("Total PnL:", float(pnls.sum()))
+    trade_count = len(pnls)
+    total_pnl = float(pnls.sum())
+    print("Trades:", trade_count)
+    print("Win rate:", round(win_rate, SUMMARY_DECIMALS))
+    print("Profit factor:", round(profit_factor, SUMMARY_DECIMALS))
+    print("Total PnL:", round(total_pnl, SUMMARY_DECIMALS))
+
+
+def print_run_config(
+    csv_path: Path,
+    trades_out: Path,
+    side: str,
+    signal_cfg: SignalConfig,
+    backtest_cfg: BacktestConfig,
+    regime_cfg: RegimeFilterConfig,
+) -> None:
+    print("Run config:")
+    print(f"  csv={csv_path}")
+    print(f"  trades_out={trades_out}")
+    print(f"  side={side}")
+    print(
+        "  backtest:"
+        f" pip_size={backtest_cfg.pip_size},"
+        f" spread_pips={backtest_cfg.spread_pips},"
+        f" spread={backtest_cfg.spread},"
+        f" sl_pips={backtest_cfg.sl_pips},"
+        f" tp_pips={backtest_cfg.tp_pips}"
+    )
+    print(
+        "  signal:"
+        f" span={signal_cfg.span},"
+        f" qwin={signal_cfg.qwin},"
+        f" quantile={signal_cfg.quantile},"
+        f" min_periods={signal_cfg.min_periods},"
+        f" min_body_ratio={signal_cfg.min_body_ratio},"
+        f" long_close_pos_max={signal_cfg.long_close_pos_max},"
+        f" short_close_pos_min={signal_cfg.short_close_pos_min}"
+    )
+    print(f"  regime_filter={regime_cfg.mode}")
+    if regime_cfg.mode == "u-compress":
+        print(
+            "  regime:"
+            f" u_window={regime_cfg.u_window},"
+            f" u_min_periods={regime_cfg.u_min_periods},"
+            f" u_compress_quantile={regime_cfg.u_compress_quantile},"
+            f" u_compress_lookback={regime_cfg.u_compress_lookback},"
+            f" u_compress_min_ratio={regime_cfg.u_compress_min_ratio}"
+        )
+    elif regime_cfg.mode == "u-breakout":
+        print(
+            "  regime:"
+            f" u_window={regime_cfg.u_window},"
+            f" u_min_periods={regime_cfg.u_min_periods},"
+            f" u_compress_quantile={regime_cfg.u_compress_quantile},"
+            f" u_breakout_window={regime_cfg.u_breakout_window}"
+        )
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Run signal generation and simple backtest.")
     parser.add_argument(
         "--csv",
-        default="USDJPY_5m_1m.csv",
-        help="Path to OHLCV CSV (default: USDJPY_5m_1m.csv)",
+        default=DEFAULT_CSV_PATH,
+        help=f"Path to OHLCV CSV (default: {DEFAULT_CSV_PATH})",
     )
     parser.add_argument(
         "--trades-out",
@@ -256,16 +318,28 @@ def parse_args() -> argparse.Namespace:
         help="Path to output trade history CSV (default: <input_stem>_trades.csv)",
     )
     parser.add_argument(
+        "--pip-size",
+        type=float,
+        default=DEFAULT_BACKTEST_CONFIG.pip_size,
+        help=f"Pip size of the instrument (default: {DEFAULT_BACKTEST_CONFIG.pip_size})",
+    )
+    parser.add_argument(
+        "--spread-pips",
+        type=float,
+        default=DEFAULT_BACKTEST_CONFIG.spread_pips,
+        help=f"Spread in pips (default: {DEFAULT_BACKTEST_CONFIG.spread_pips})",
+    )
+    parser.add_argument(
         "--sl-pips",
         type=float,
-        default=100.0,
-        help="Stop-loss in pips (default: 100.0)",
+        default=DEFAULT_BACKTEST_CONFIG.sl_pips,
+        help=f"Stop-loss in pips (default: {DEFAULT_BACKTEST_CONFIG.sl_pips})",
     )
     parser.add_argument(
         "--tp-pips",
         type=float,
-        default=10.0,
-        help="Take-profit in pips (default: 10.0)",
+        default=DEFAULT_BACKTEST_CONFIG.tp_pips,
+        help=f"Take-profit in pips (default: {DEFAULT_BACKTEST_CONFIG.tp_pips})",
     )
     parser.add_argument(
         "--side",
@@ -274,46 +348,92 @@ def parse_args() -> argparse.Namespace:
         help="Trade side selection (default: both)",
     )
     parser.add_argument(
+        "--span",
+        type=int,
+        default=DEFAULT_SIGNAL_CONFIG.span,
+        help=f"EWMA span for variance estimation (default: {DEFAULT_SIGNAL_CONFIG.span})",
+    )
+    parser.add_argument(
+        "--qwin",
+        type=int,
+        default=DEFAULT_SIGNAL_CONFIG.qwin,
+        help=f"Rolling window for overheat quantile (default: {DEFAULT_SIGNAL_CONFIG.qwin})",
+    )
+    parser.add_argument(
+        "--quantile",
+        type=float,
+        default=DEFAULT_SIGNAL_CONFIG.quantile,
+        help=f"Overheat quantile threshold (default: {DEFAULT_SIGNAL_CONFIG.quantile})",
+    )
+    parser.add_argument(
+        "--min-periods",
+        type=int,
+        default=DEFAULT_SIGNAL_CONFIG.min_periods,
+        help=f"Min periods for overheat rolling quantile (default: {DEFAULT_SIGNAL_CONFIG.min_periods})",
+    )
+    parser.add_argument(
+        "--min-body-ratio",
+        type=float,
+        default=DEFAULT_SIGNAL_CONFIG.min_body_ratio,
+        help=f"Minimum body/range ratio filter (default: {DEFAULT_SIGNAL_CONFIG.min_body_ratio})",
+    )
+    parser.add_argument(
+        "--long-close-pos-max",
+        type=float,
+        default=DEFAULT_SIGNAL_CONFIG.long_close_pos_max,
+        help=f"Long signal close-position upper bound (default: {DEFAULT_SIGNAL_CONFIG.long_close_pos_max})",
+    )
+    parser.add_argument(
+        "--short-close-pos-min",
+        type=float,
+        default=DEFAULT_SIGNAL_CONFIG.short_close_pos_min,
+        help=f"Short signal close-position lower bound (default: {DEFAULT_SIGNAL_CONFIG.short_close_pos_min})",
+    )
+    parser.add_argument(
         "--regime-filter",
         choices=["none", "u-compress", "u-breakout"],
-        default="none",
-        help="Regime filter mode (default: none)",
+        default=DEFAULT_REGIME_CONFIG.mode,
+        help=f"Regime filter mode (default: {DEFAULT_REGIME_CONFIG.mode})",
     )
     parser.add_argument(
         "--u-window",
         type=int,
-        default=200,
-        help="Rolling window for u-compression filter (default: 200)",
+        default=DEFAULT_REGIME_CONFIG.u_window,
+        help=f"Rolling window for u-compression filter (default: {DEFAULT_REGIME_CONFIG.u_window})",
     )
     parser.add_argument(
         "--u-min-periods",
         type=int,
-        default=50,
-        help="Min periods for rolling quantile in u filter (default: 50)",
+        default=DEFAULT_REGIME_CONFIG.u_min_periods,
+        help=f"Min periods for rolling quantile in u filter (default: {DEFAULT_REGIME_CONFIG.u_min_periods})",
     )
     parser.add_argument(
         "--u-compress-quantile",
         type=float,
-        default=0.35,
-        help="Allow entries only when u <= rolling quantile(u) (default: 0.35)",
+        default=DEFAULT_REGIME_CONFIG.u_compress_quantile,
+        help="Allow entries only when u <= rolling quantile(u) "
+        f"(default: {DEFAULT_REGIME_CONFIG.u_compress_quantile})",
     )
     parser.add_argument(
         "--u-compress-lookback",
         type=int,
-        default=96,
-        help="Require compression observed within this many bars (default: 96)",
+        default=DEFAULT_REGIME_CONFIG.u_compress_lookback,
+        help="Require compression observed within this many bars "
+        f"(default: {DEFAULT_REGIME_CONFIG.u_compress_lookback})",
     )
     parser.add_argument(
         "--u-compress-min-ratio",
         type=float,
-        default=0.2,
-        help="Min compression ratio in lookback window (default: 0.2)",
+        default=DEFAULT_REGIME_CONFIG.u_compress_min_ratio,
+        help="Min compression ratio in lookback window "
+        f"(default: {DEFAULT_REGIME_CONFIG.u_compress_min_ratio})",
     )
     parser.add_argument(
         "--u-breakout-window",
         type=int,
-        default=24,
-        help="Allow entries only within this many bars after leaving compression (default: 24)",
+        default=DEFAULT_REGIME_CONFIG.u_breakout_window,
+        help="Allow entries only within this many bars after leaving compression "
+        f"(default: {DEFAULT_REGIME_CONFIG.u_breakout_window})",
     )
     return parser.parse_args()
 
@@ -326,8 +446,21 @@ def main() -> None:
     )
 
     df = load_ohlc(args.csv)
-    signal_cfg = SignalConfig()
-    backtest_cfg = BacktestConfig(sl_pips=args.sl_pips, tp_pips=args.tp_pips)
+    signal_cfg = SignalConfig(
+        span=args.span,
+        qwin=args.qwin,
+        quantile=args.quantile,
+        min_periods=args.min_periods,
+        min_body_ratio=args.min_body_ratio,
+        long_close_pos_max=args.long_close_pos_max,
+        short_close_pos_min=args.short_close_pos_min,
+    )
+    backtest_cfg = BacktestConfig(
+        pip_size=args.pip_size,
+        spread_pips=args.spread_pips,
+        sl_pips=args.sl_pips,
+        tp_pips=args.tp_pips,
+    )
     regime_cfg = RegimeFilterConfig(
         mode=args.regime_filter,
         u_window=args.u_window,
@@ -336,6 +469,14 @@ def main() -> None:
         u_compress_lookback=args.u_compress_lookback,
         u_compress_min_ratio=args.u_compress_min_ratio,
         u_breakout_window=args.u_breakout_window,
+    )
+    print_run_config(
+        csv_path=csv_path,
+        trades_out=trades_out,
+        side=args.side,
+        signal_cfg=signal_cfg,
+        backtest_cfg=backtest_cfg,
+        regime_cfg=regime_cfg,
     )
 
     raw_long_signal, raw_short_signal = build_signals(df, signal_cfg)
