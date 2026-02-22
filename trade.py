@@ -27,15 +27,15 @@ class RegimeFilterConfig:
     u_compress_quantile: float = 0.35
     u_compress_lookback: int = 96
     u_compress_min_ratio: float = 0.2
-    u_breakout_window: int = 24
+    u_breakout_window: int = 36
 
 
 @dataclass(frozen=True)
 class BacktestConfig:
     pip_size: float = 0.01  # USDJPY
     spread_pips: float = 0.2
-    sl_pips: float = 100
-    tp_pips: float = 10
+    sl_pips: float = 30
+    tp_pips: float = 20
 
     @property
     def spread(self) -> float:
