@@ -69,9 +69,17 @@ class AdaptiveAdxConfig:
 
 @dataclass(frozen=True)
 class LossBrakeConfig:
-    enabled: bool = True
+    enabled: bool = False
     loss_streak_trigger: int = 3
-    skip_entries_after_trigger: int = 2
+    skip_entries_after_trigger: int = 12
+
+
+@dataclass(frozen=True)
+class ReaccelExitConfig:
+    enabled: bool = False
+    threshold: float = 0.0
+    consecutive_bars: int = 2
+    min_loss_pips: float = 10.0
 
 
 DEFAULT_SIGNAL_CONFIG = SignalConfig()
@@ -80,6 +88,7 @@ DEFAULT_TREND_CONFIG = TrendDirectionConfig()
 DEFAULT_BACKTEST_CONFIG = BacktestConfig()
 DEFAULT_ADAPTIVE_ADX_CONFIG = AdaptiveAdxConfig()
 DEFAULT_LOSS_BRAKE_CONFIG = LossBrakeConfig()
+DEFAULT_REACCEL_EXIT_CONFIG = ReaccelExitConfig()
 
 
 def load_ohlc(path: str) -> pd.DataFrame:
@@ -126,6 +135,11 @@ def compute_u_series(df: pd.DataFrame, span: int) -> pd.Series:
     v = xsq.ewm(span=span, adjust=False).mean()
     sigma = np.sqrt(v)
     return pd.Series(np.log(np.maximum(sigma.to_numpy(), 1e-12)), index=df.index)
+
+
+def compute_acceleration_series(df: pd.DataFrame, span: int) -> pd.Series:
+    u_series = compute_u_series(df, span=span)
+    return u_series.diff().diff()
 
 
 def compute_adx(df: pd.DataFrame, period: int) -> pd.Series:
@@ -270,11 +284,14 @@ def run_backtest(
     cfg: BacktestConfig,
     adaptive_adx_cfg: AdaptiveAdxConfig,
     loss_brake_cfg: LossBrakeConfig,
+    reaccel_exit_cfg: ReaccelExitConfig,
     adx_series: pd.Series | None,
+    accel_series: pd.Series | None,
 ) -> pd.DataFrame:
     o = df["open"]
     h = df["high"]
     l = df["low"]
+    c = df["close"]
 
     position = 0
     entry = np.nan
@@ -287,6 +304,7 @@ def run_backtest(
     side = ""
     consecutive_losses = 0
     entry_cooldown_remaining = 0
+    reaccel_streak = 0
     trade_rows: list[dict[str, float | str | pd.Timestamp]] = []
 
     for i in range(len(df) - 1):
@@ -313,6 +331,7 @@ def run_backtest(
                 entry_time = df.index[i + 1]
                 adx_at_entry = adx_now
                 side = "long"
+                reaccel_streak = 0
             elif short_signal.iloc[i]:
                 position = -1
                 entry = o.iloc[i + 1] - cfg.spread / 2
@@ -321,8 +340,70 @@ def run_backtest(
                 entry_time = df.index[i + 1]
                 adx_at_entry = adx_now
                 side = "short"
+                reaccel_streak = 0
 
         if position != 0:
+            accel_now = float(accel_series.iloc[i]) if accel_series is not None else np.nan
+            unrealized_pnl = (c.iloc[i] - entry) * position * position_size
+            unrealized_pnl_pips = unrealized_pnl / cfg.pip_size
+            if reaccel_exit_cfg.enabled:
+                if (
+                    unrealized_pnl_pips <= -reaccel_exit_cfg.min_loss_pips
+                    and not np.isnan(accel_now)
+                    and accel_now > reaccel_exit_cfg.threshold
+                ):
+                    reaccel_streak += 1
+                else:
+                    reaccel_streak = 0
+            if (
+                reaccel_exit_cfg.enabled
+                and reaccel_streak >= reaccel_exit_cfg.consecutive_bars
+            ):
+                if position == 1:
+                    exit_price = o.iloc[i + 1] - cfg.spread / 2
+                else:
+                    exit_price = o.iloc[i + 1] + cfg.spread / 2
+                pnl = (exit_price - entry) * position * position_size
+                is_loss = pnl < 0
+                trade_rows.append(
+                    {
+                        "entry_time": entry_time,
+                        "exit_time": df.index[i + 1],
+                        "side": side,
+                        "size": float(position_size),
+                        "adx_at_entry": float(adx_at_entry) if not np.isnan(adx_at_entry) else np.nan,
+                        "entry_price": float(entry),
+                        "exit_price": float(exit_price),
+                        "sl_price": float(sl),
+                        "tp_price": float(tp),
+                        "tp_pips_used": float(tp_pips_used),
+                        "exit_reason": "reaccel",
+                        "accel_at_exit": float(accel_now),
+                        "pnl_price": float(pnl),
+                        "pnl_pips": float(pnl / cfg.pip_size),
+                    }
+                )
+                position = 0
+                entry = np.nan
+                sl = np.nan
+                tp = np.nan
+                position_size = 1.0
+                tp_pips_used = cfg.tp_pips
+                adx_at_entry = np.nan
+                entry_time = None
+                side = ""
+                reaccel_streak = 0
+
+                if loss_brake_cfg.enabled:
+                    if is_loss:
+                        consecutive_losses += 1
+                    else:
+                        consecutive_losses = 0
+                    if consecutive_losses >= loss_brake_cfg.loss_streak_trigger:
+                        entry_cooldown_remaining = loss_brake_cfg.skip_entries_after_trigger
+                        consecutive_losses = 0
+                continue
+
             hi = h.iloc[i + 1]
             lo = l.iloc[i + 1]
             exit_price = None
@@ -359,6 +440,7 @@ def run_backtest(
                         "tp_price": float(tp),
                         "tp_pips_used": float(tp_pips_used),
                         "exit_reason": exit_reason,
+                        "accel_at_exit": float(accel_now) if not np.isnan(accel_now) else np.nan,
                         "pnl_price": float(pnl),
                         "pnl_pips": float(pnl / cfg.pip_size),
                     }
@@ -372,6 +454,7 @@ def run_backtest(
                 adx_at_entry = np.nan
                 entry_time = None
                 side = ""
+                reaccel_streak = 0
 
                 if loss_brake_cfg.enabled:
                     if is_loss:
@@ -424,6 +507,7 @@ def print_run_config(
     trend_cfg: TrendDirectionConfig,
     adaptive_adx_cfg: AdaptiveAdxConfig,
     loss_brake_cfg: LossBrakeConfig,
+    reaccel_exit_cfg: ReaccelExitConfig,
 ) -> None:
     print("Run config:")
     print(f"  csv={csv_path}")
@@ -512,6 +596,14 @@ def print_run_config(
             f" loss_streak_trigger={loss_brake_cfg.loss_streak_trigger},"
             f" skip_entries_after_trigger={loss_brake_cfg.skip_entries_after_trigger}"
         )
+    print(f"  reaccel_exit={reaccel_exit_cfg.enabled}")
+    if reaccel_exit_cfg.enabled:
+        print(
+            "  reaccel_exit_cfg:"
+            f" threshold={reaccel_exit_cfg.threshold},"
+            f" consecutive_bars={reaccel_exit_cfg.consecutive_bars},"
+            f" min_loss_pips={reaccel_exit_cfg.min_loss_pips}"
+        )
 
 
 def parse_args() -> argparse.Namespace:
@@ -584,6 +676,34 @@ def parse_args() -> argparse.Namespace:
         help="Skip this many next entry opportunities after brake trigger "
         f"(default: {DEFAULT_LOSS_BRAKE_CONFIG.skip_entries_after_trigger})",
     )
+    parser.add_argument(
+        "--reaccel-exit",
+        action=argparse.BooleanOptionalAction,
+        default=DEFAULT_REACCEL_EXIT_CONFIG.enabled,
+        help="Enable/disable re-acceleration exit (a > threshold) "
+        f"(default: {DEFAULT_REACCEL_EXIT_CONFIG.enabled})",
+    )
+    parser.add_argument(
+        "--reaccel-threshold",
+        type=float,
+        default=DEFAULT_REACCEL_EXIT_CONFIG.threshold,
+        help="Acceleration threshold for re-acceleration exit "
+        f"(default: {DEFAULT_REACCEL_EXIT_CONFIG.threshold})",
+    )
+    parser.add_argument(
+        "--reaccel-consecutive-bars",
+        type=int,
+        default=DEFAULT_REACCEL_EXIT_CONFIG.consecutive_bars,
+        help="Require this many consecutive bars with a > threshold before exit "
+        f"(default: {DEFAULT_REACCEL_EXIT_CONFIG.consecutive_bars})",
+    )
+    parser.add_argument(
+        "--reaccel-min-loss-pips",
+        type=float,
+        default=DEFAULT_REACCEL_EXIT_CONFIG.min_loss_pips,
+        help="Enable re-accel exit only when unrealized loss is at least this many pips "
+        f"(default: {DEFAULT_REACCEL_EXIT_CONFIG.min_loss_pips})",
+    )
 
     return parser.parse_args()
 
@@ -640,6 +760,12 @@ def main() -> None:
         loss_streak_trigger=args.loss_streak_trigger,
         skip_entries_after_trigger=args.skip_entries_after_trigger,
     )
+    reaccel_exit_cfg = ReaccelExitConfig(
+        enabled=args.reaccel_exit,
+        threshold=args.reaccel_threshold,
+        consecutive_bars=args.reaccel_consecutive_bars,
+        min_loss_pips=args.reaccel_min_loss_pips,
+    )
 
     if adaptive_adx_cfg.adx_low_th >= adaptive_adx_cfg.adx_high_th:
         raise ValueError("--adx-low-th must be smaller than --adx-high-th")
@@ -647,6 +773,10 @@ def main() -> None:
         raise ValueError("--loss-streak-trigger must be > 0")
     if loss_brake_cfg.skip_entries_after_trigger < 0:
         raise ValueError("--skip-entries-after-trigger must be >= 0")
+    if reaccel_exit_cfg.consecutive_bars <= 0:
+        raise ValueError("--reaccel-consecutive-bars must be > 0")
+    if reaccel_exit_cfg.min_loss_pips < 0:
+        raise ValueError("--reaccel-min-loss-pips must be >= 0")
 
     df = load_ohlc(args.csv)
 
@@ -660,6 +790,7 @@ def main() -> None:
         trend_cfg=trend_cfg,
         adaptive_adx_cfg=adaptive_adx_cfg,
         loss_brake_cfg=loss_brake_cfg,
+        reaccel_exit_cfg=reaccel_exit_cfg,
     )
 
     raw_long_signal, raw_short_signal = build_signals(df, signal_cfg)
@@ -683,6 +814,7 @@ def main() -> None:
         long_signal = pd.Series(False, index=long_signal.index)
 
     adx_series = compute_adx(df, adaptive_adx_cfg.adx_period) if adaptive_adx_cfg.enabled else None
+    accel_series = compute_acceleration_series(df, span=signal_cfg.span) if reaccel_exit_cfg.enabled else None
 
     trades = run_backtest(
         df=df,
@@ -691,7 +823,9 @@ def main() -> None:
         cfg=backtest_cfg,
         adaptive_adx_cfg=adaptive_adx_cfg,
         loss_brake_cfg=loss_brake_cfg,
+        reaccel_exit_cfg=reaccel_exit_cfg,
         adx_series=adx_series,
+        accel_series=accel_series,
     )
     trades.to_csv(trades_out, index=False)
 
@@ -756,6 +890,13 @@ def main() -> None:
             "Loss Brake: "
             f"trigger={loss_brake_cfg.loss_streak_trigger}, "
             f"skip_entries={loss_brake_cfg.skip_entries_after_trigger}"
+        )
+    if reaccel_exit_cfg.enabled:
+        print(
+            "Reaccel Exit: "
+            f"threshold={reaccel_exit_cfg.threshold}, "
+            f"consecutive_bars={reaccel_exit_cfg.consecutive_bars}, "
+            f"min_loss_pips={reaccel_exit_cfg.min_loss_pips}"
         )
 
     print_summary(long_signal, short_signal, trades)
