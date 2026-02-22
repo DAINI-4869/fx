@@ -79,7 +79,7 @@ class ReaccelExitConfig:
     enabled: bool = False
     threshold: float = 0.0
     consecutive_bars: int = 2
-    min_loss_pips: float = 10.0
+    min_loss_pips: float = 15.0
 
 
 DEFAULT_SIGNAL_CONFIG = SignalConfig()
