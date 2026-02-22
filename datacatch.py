@@ -149,11 +149,16 @@ def hour_range(start: dt.datetime, end: dt.datetime) -> list[dt.datetime]:
     return out
 
 
-def write_csv(path: str, bars: dict[dt.datetime, Bar]) -> int:
-    count = 0
+def init_csv(path: str) -> None:
     with open(path, "w", newline="", encoding="utf-8") as f:
         writer = csv.writer(f)
         writer.writerow(["timestamp_utc", "open", "high", "low", "close", "volume"])
+
+
+def append_bars_csv(path: str, bars: dict[dt.datetime, Bar]) -> int:
+    count = 0
+    with open(path, "a", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f)
         for ts in sorted(bars):
             row = bars[ts]
             writer.writerow(
@@ -170,6 +175,12 @@ def write_csv(path: str, bars: dict[dt.datetime, Bar]) -> int:
     return count
 
 
+def chunk_hours(hours: list[dt.datetime], chunk_size: int) -> list[list[dt.datetime]]:
+    if chunk_size <= 0:
+        return [hours]
+    return [hours[i : i + chunk_size] for i in range(0, len(hours), chunk_size)]
+
+
 def fetch_hours(
     symbol: str,
     hours: list[dt.datetime],
@@ -179,29 +190,74 @@ def fetch_hours(
     timeframe_minutes: int,
     progress_every: int = 100,
     progress_prefix: str = "Progress",
+    submit_all_futures: bool = False,
 ) -> tuple[dict[dt.datetime, Bar], list[dt.datetime]]:
     bars_all: dict[dt.datetime, Bar] = {}
     failed_hours: list[dt.datetime] = []
     done = 0
+    total = len(hours)
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
-        futures = {
-            executor.submit(fetch_hour_ticks, symbol, h, timeout, retries, timeframe_minutes): h
-            for h in hours
-        }
-        total = len(futures)
-        for future in concurrent.futures.as_completed(futures):
-            h = futures[future]
-            try:
-                chunk = future.result()
-                bars_all.update(chunk)
-            except Exception as exc:  # noqa: BLE001
-                failed_hours.append(h)
-                print(f"Failed {h.isoformat()}: {exc}", file=sys.stderr, flush=True)
+        if submit_all_futures:
+            futures = {
+                executor.submit(fetch_hour_ticks, symbol, h, timeout, retries, timeframe_minutes): h
+                for h in hours
+            }
+            for future in concurrent.futures.as_completed(futures):
+                h = futures[future]
+                try:
+                    chunk = future.result()
+                    bars_all.update(chunk)
+                except Exception as exc:  # noqa: BLE001
+                    failed_hours.append(h)
+                    print(f"Failed {h.isoformat()}: {exc}", file=sys.stderr, flush=True)
 
-            done += 1
-            if done % progress_every == 0 or done == total:
-                print(f"{progress_prefix}: {done}/{total}", flush=True)
+                done += 1
+                if done % progress_every == 0 or done == total:
+                    print(f"{progress_prefix}: {done}/{total}", flush=True)
+        else:
+            in_flight: dict[concurrent.futures.Future[dict[dt.datetime, Bar]], dt.datetime] = {}
+            hour_iter = iter(hours)
+
+            while len(in_flight) < workers:
+                try:
+                    h = next(hour_iter)
+                except StopIteration:
+                    break
+                future = executor.submit(fetch_hour_ticks, symbol, h, timeout, retries, timeframe_minutes)
+                in_flight[future] = h
+
+            while in_flight:
+                done_set, _ = concurrent.futures.wait(
+                    in_flight,
+                    return_when=concurrent.futures.FIRST_COMPLETED,
+                )
+                for future in done_set:
+                    h = in_flight.pop(future)
+                    try:
+                        chunk = future.result()
+                        bars_all.update(chunk)
+                    except Exception as exc:  # noqa: BLE001
+                        failed_hours.append(h)
+                        print(f"Failed {h.isoformat()}: {exc}", file=sys.stderr, flush=True)
+
+                    done += 1
+                    if done % progress_every == 0 or done == total:
+                        print(f"{progress_prefix}: {done}/{total}", flush=True)
+
+                    try:
+                        next_h = next(hour_iter)
+                    except StopIteration:
+                        continue
+                    next_future = executor.submit(
+                        fetch_hour_ticks,
+                        symbol,
+                        next_h,
+                        timeout,
+                        retries,
+                        timeframe_minutes,
+                    )
+                    in_flight[next_future] = next_h
 
     return bars_all, failed_hours
 
@@ -284,6 +340,64 @@ def summarize_quality(
     }
 
 
+def summarize_quality_from_timestamps(
+    timestamps: list[dt.datetime],
+    timeframe_minutes: int,
+    max_gap_examples: int = 10,
+) -> dict[str, object]:
+    if not timestamps:
+        return {
+            "bar_count": 0,
+            "start": None,
+            "end": None,
+            "non_step_gaps": 0,
+            "missing_bars_total": 0,
+            "weekday_gaps_gt30m": 0,
+            "weekday_missing_bars": 0,
+            "gap_examples": [],
+        }
+
+    ts = sorted(set(timestamps))
+    gap_step = dt.timedelta(minutes=timeframe_minutes)
+    non_step_gaps = 0
+    missing_bars_total = 0
+    weekday_gaps_gt30m = 0
+    weekday_missing_bars = 0
+    gap_examples: list[dict[str, object]] = []
+
+    for prev, cur in zip(ts, ts[1:]):
+        delta = cur - prev
+        if delta != gap_step:
+            non_step_gaps += 1
+            missing = int(delta.total_seconds() // gap_step.total_seconds()) - 1
+            if missing > 0:
+                missing_bars_total += missing
+                if len(gap_examples) < max_gap_examples:
+                    gap_examples.append(
+                        {
+                            "from": prev.isoformat(),
+                            "to": cur.isoformat(),
+                            "delta_minutes": int(delta.total_seconds() // 60),
+                            "missing_bars": missing,
+                        }
+                    )
+            if delta > dt.timedelta(minutes=30) and prev.weekday() < 5 and cur.weekday() < 5:
+                weekday_gaps_gt30m += 1
+                if missing > 0:
+                    weekday_missing_bars += missing
+
+    return {
+        "bar_count": len(ts),
+        "start": ts[0],
+        "end": ts[-1],
+        "non_step_gaps": non_step_gaps,
+        "missing_bars_total": missing_bars_total,
+        "weekday_gaps_gt30m": weekday_gaps_gt30m,
+        "weekday_missing_bars": weekday_missing_bars,
+        "gap_examples": gap_examples,
+    }
+
+
 def write_quality_report(path: str, quality: dict[str, object]) -> None:
     serializable = dict(quality)
     if isinstance(serializable.get("start"), dt.datetime):
@@ -318,6 +432,18 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     )
     parser.add_argument(
         "--workers", type=int, default=12, help="Concurrent hourly downloads (default: 12)"
+    )
+    parser.add_argument(
+        "--chunk-hours",
+        type=int,
+        default=168,
+        help="Fetch/write in hour chunks to cap memory (default: 168, set 0 for all-at-once)",
+    )
+    parser.add_argument(
+        "--submit-all-futures",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Submit all hourly tasks at once (legacy behavior, default: False)",
     )
     parser.add_argument(
         "--timeframe-minutes",
@@ -375,6 +501,10 @@ def main(argv: list[str]) -> int:
     args = parse_args(argv)
     if args.timeframe_minutes <= 0 or 60 % args.timeframe_minutes != 0:
         raise ValueError("--timeframe-minutes must be a positive divisor of 60")
+    if args.workers <= 0:
+        raise ValueError("--workers must be > 0")
+    if args.recovery_workers <= 0:
+        raise ValueError("--recovery-workers must be > 0")
 
     now = dt.datetime.now(dt.timezone.utc).replace(minute=0, second=0, microsecond=0)
     if args.start is not None or args.end is not None:
@@ -406,44 +536,75 @@ def main(argv: list[str]) -> int:
     print(f"Hourly files: {len(hours)} / workers: {args.workers}", flush=True)
     print(f"Timeout: {args.timeout}s / retries per hour: {args.retries}", flush=True)
     print(f"Timeframe: {args.timeframe_minutes}m", flush=True)
-
-    bars_all, failed_hours = fetch_hours(
-        symbol=args.symbol,
-        hours=hours,
-        workers=args.workers,
-        timeout=args.timeout,
-        retries=args.retries,
-        timeframe_minutes=args.timeframe_minutes,
-        progress_prefix="Progress",
+    print(
+        f"Chunk hours: {args.chunk_hours if args.chunk_hours > 0 else 'all'} / "
+        f"submit_all_futures={args.submit_all_futures}",
+        flush=True,
     )
 
-    remaining = sorted(set(failed_hours))
-    for p in range(1, args.recovery_passes + 1):
-        if not remaining:
-            break
+    init_csv(args.output)
+    all_timestamps: list[dt.datetime] = []
+    all_failed_hours: list[dt.datetime] = []
+    written_total = 0
 
+    chunks = chunk_hours(hours, args.chunk_hours)
+    chunk_total = len(chunks)
+    for idx, hour_chunk in enumerate(chunks, start=1):
         print(
-            f"Recovery pass {p}/{args.recovery_passes}: retrying {len(remaining)} failed hours "
-            f"(workers={args.recovery_workers}, retries={args.recovery_retries})",
+            f"Chunk {idx}/{chunk_total}: hours={len(hour_chunk)} "
+            f"({hour_chunk[0].isoformat()} -> {hour_chunk[-1].isoformat()})",
             flush=True,
         )
-        recovered_bars, still_failed = fetch_hours(
+        bars_chunk, failed_hours = fetch_hours(
             symbol=args.symbol,
-            hours=remaining,
-            workers=args.recovery_workers,
+            hours=hour_chunk,
+            workers=args.workers,
             timeout=args.timeout,
-            retries=args.recovery_retries,
+            retries=args.retries,
             timeframe_minutes=args.timeframe_minutes,
-            progress_prefix=f"Recovery {p}",
-            progress_every=20,
+            progress_prefix=f"Progress {idx}/{chunk_total}",
+            submit_all_futures=args.submit_all_futures,
         )
-        bars_all.update(recovered_bars)
-        remaining = sorted(set(still_failed))
 
-    written = write_csv(args.output, bars_all)
-    print(f"Wrote {written} bars to {args.output}", flush=True)
-    quality = summarize_quality(
-        bars=bars_all,
+        remaining = sorted(set(failed_hours))
+        for p in range(1, args.recovery_passes + 1):
+            if not remaining:
+                break
+
+            print(
+                f"Recovery pass {p}/{args.recovery_passes} for chunk {idx}/{chunk_total}: "
+                f"retrying {len(remaining)} failed hours "
+                f"(workers={args.recovery_workers}, retries={args.recovery_retries})",
+                flush=True,
+            )
+            recovered_bars, still_failed = fetch_hours(
+                symbol=args.symbol,
+                hours=remaining,
+                workers=args.recovery_workers,
+                timeout=args.timeout,
+                retries=args.recovery_retries,
+                timeframe_minutes=args.timeframe_minutes,
+                progress_prefix=f"Recovery {idx}/{chunk_total}-{p}",
+                progress_every=20,
+                submit_all_futures=args.submit_all_futures,
+            )
+            bars_chunk.update(recovered_bars)
+            remaining = sorted(set(still_failed))
+
+        written_chunk = append_bars_csv(args.output, bars_chunk)
+        written_total += written_chunk
+        all_timestamps.extend(bars_chunk.keys())
+        all_failed_hours.extend(remaining)
+        print(
+            f"Chunk {idx}/{chunk_total} wrote {written_chunk} bars; "
+            f"remaining_failed_hours={len(remaining)}",
+            flush=True,
+        )
+
+    remaining = sorted(set(all_failed_hours))
+    print(f"Wrote {written_total} bars to {args.output}", flush=True)
+    quality = summarize_quality_from_timestamps(
+        timestamps=all_timestamps,
         timeframe_minutes=args.timeframe_minutes,
     )
     print(

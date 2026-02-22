@@ -10,3 +10,4 @@ wheels/
 .venv
 
 *_trades.csv
+*_quality.json

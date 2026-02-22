@@ -69,14 +69,14 @@ class AdaptiveAdxConfig:
 
 @dataclass(frozen=True)
 class LossBrakeConfig:
-    enabled: bool = False
+    enabled: bool = True
     loss_streak_trigger: int = 3
     skip_entries_after_trigger: int = 12
 
 
 @dataclass(frozen=True)
 class ReaccelExitConfig:
-    enabled: bool = False
+    enabled: bool = True
     threshold: float = 0.0
     consecutive_bars: int = 2
     min_loss_pips: float = 15.0
