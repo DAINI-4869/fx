@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -82,6 +83,22 @@ class ReaccelExitConfig:
     min_loss_pips: float = 15.0
 
 
+@dataclass(frozen=True)
+class MaCrossConfig:
+    fast_window: int = 24
+    slow_window: int = 96
+    min_gap: float = 0.0
+
+
+@dataclass(frozen=True)
+class StrategySpec:
+    name: str
+    description: str
+    supports_regime_filter: bool
+    supports_trend_filter: bool
+    supports_reaccel_exit: bool
+
+
 DEFAULT_SIGNAL_CONFIG = SignalConfig()
 DEFAULT_REGIME_CONFIG = RegimeFilterConfig()
 DEFAULT_TREND_CONFIG = TrendDirectionConfig()
@@ -89,6 +106,25 @@ DEFAULT_BACKTEST_CONFIG = BacktestConfig()
 DEFAULT_ADAPTIVE_ADX_CONFIG = AdaptiveAdxConfig()
 DEFAULT_LOSS_BRAKE_CONFIG = LossBrakeConfig()
 DEFAULT_REACCEL_EXIT_CONFIG = ReaccelExitConfig()
+DEFAULT_MA_CROSS_CONFIG = MaCrossConfig()
+
+STRATEGY_SPECS: dict[str, StrategySpec] = {
+    "vol-stall": StrategySpec(
+        name="vol-stall",
+        description="Current overheat + stall reversal strategy",
+        supports_regime_filter=True,
+        supports_trend_filter=True,
+        supports_reaccel_exit=True,
+    ),
+    "ma-cross": StrategySpec(
+        name="ma-cross",
+        description="Simple MA cross strategy (entry cross only)",
+        supports_regime_filter=False,
+        supports_trend_filter=False,
+        supports_reaccel_exit=False,
+    ),
+}
+DEFAULT_STRATEGY = "vol-stall"
 
 
 def load_ohlc(path: str) -> pd.DataFrame:
@@ -124,6 +160,17 @@ def build_signals(df: pd.DataFrame, cfg: SignalConfig) -> tuple[pd.Series, pd.Se
 
     long_signal = overheat & stall & not_wick & (close_pos <= cfg.long_close_pos_max)
     short_signal = overheat & stall & not_wick & (close_pos >= cfg.short_close_pos_min)
+    return long_signal.fillna(False), short_signal.fillna(False)
+
+
+def build_ma_cross_signals(df: pd.DataFrame, cfg: MaCrossConfig) -> tuple[pd.Series, pd.Series]:
+    close = df["close"]
+    fast = close.rolling(cfg.fast_window, min_periods=cfg.fast_window).mean()
+    slow = close.rolling(cfg.slow_window, min_periods=cfg.slow_window).mean()
+    gap = fast - slow
+
+    long_signal = (gap > cfg.min_gap) & (gap.shift(1) <= cfg.min_gap)
+    short_signal = (gap < -cfg.min_gap) & (gap.shift(1) >= -cfg.min_gap)
     return long_signal.fillna(False), short_signal.fillna(False)
 
 
@@ -501,7 +548,8 @@ def print_run_config(
     csv_path: Path,
     trades_out: Path,
     side: str,
-    signal_cfg: SignalConfig,
+    strategy_spec: StrategySpec,
+    strategy_cfg_text: str,
     backtest_cfg: BacktestConfig,
     regime_cfg: RegimeFilterConfig,
     trend_cfg: TrendDirectionConfig,
@@ -513,6 +561,8 @@ def print_run_config(
     print(f"  csv={csv_path}")
     print(f"  trades_out={trades_out}")
     print(f"  side={side}")
+    print(f"  strategy={strategy_spec.name}")
+    print(f"  strategy_cfg: {strategy_cfg_text}")
     print(
         "  backtest:"
         f" pip_size={backtest_cfg.pip_size},"
@@ -521,63 +571,59 @@ def print_run_config(
         f" sl_pips={backtest_cfg.sl_pips},"
         f" tp_pips={backtest_cfg.tp_pips}"
     )
-    print(
-        "  signal:"
-        f" span={signal_cfg.span},"
-        f" qwin={signal_cfg.qwin},"
-        f" quantile={signal_cfg.quantile},"
-        f" min_periods={signal_cfg.min_periods},"
-        f" min_body_ratio={signal_cfg.min_body_ratio},"
-        f" long_close_pos_max={signal_cfg.long_close_pos_max},"
-        f" short_close_pos_min={signal_cfg.short_close_pos_min}"
-    )
-    print(f"  regime_filter={regime_cfg.mode}")
-    if regime_cfg.mode == "u-compress":
-        print(
-            "  regime:"
-            f" u_window={regime_cfg.u_window},"
-            f" u_min_periods={regime_cfg.u_min_periods},"
-            f" u_compress_quantile={regime_cfg.u_compress_quantile},"
-            f" u_compress_lookback={regime_cfg.u_compress_lookback},"
-            f" u_compress_min_ratio={regime_cfg.u_compress_min_ratio}"
-        )
-    elif regime_cfg.mode == "u-breakout":
-        print(
-            "  regime:"
-            f" u_window={regime_cfg.u_window},"
-            f" u_min_periods={regime_cfg.u_min_periods},"
-            f" u_compress_quantile={regime_cfg.u_compress_quantile},"
-            f" u_breakout_window={regime_cfg.u_breakout_window}"
-        )
+    if strategy_spec.supports_regime_filter:
+        print(f"  regime_filter={regime_cfg.mode}")
+        if regime_cfg.mode == "u-compress":
+            print(
+                "  regime:"
+                f" u_window={regime_cfg.u_window},"
+                f" u_min_periods={regime_cfg.u_min_periods},"
+                f" u_compress_quantile={regime_cfg.u_compress_quantile},"
+                f" u_compress_lookback={regime_cfg.u_compress_lookback},"
+                f" u_compress_min_ratio={regime_cfg.u_compress_min_ratio}"
+            )
+        elif regime_cfg.mode == "u-breakout":
+            print(
+                "  regime:"
+                f" u_window={regime_cfg.u_window},"
+                f" u_min_periods={regime_cfg.u_min_periods},"
+                f" u_compress_quantile={regime_cfg.u_compress_quantile},"
+                f" u_breakout_window={regime_cfg.u_breakout_window}"
+            )
+    else:
+        print("  regime_filter=(not supported by this strategy)")
 
-    print(f"  trend_filter={trend_cfg.mode}")
-    if trend_cfg.mode == "price-ma":
-        print(
-            "  trend:"
-            f" ma_window={trend_cfg.ma_window},"
-            f" neutral_band={trend_cfg.neutral_band}"
-        )
-    elif trend_cfg.mode == "ma-slope":
-        print(
-            "  trend:"
-            f" ma_window={trend_cfg.ma_window},"
-            f" slope_eps={trend_cfg.slope_eps},"
-            f" slope_eps_mode={trend_cfg.slope_eps_mode},"
-            f" slope_eps_k={trend_cfg.slope_eps_k},"
-            f" slope_eps_window={trend_cfg.slope_eps_window},"
-            f" atr_period={trend_cfg.atr_period}"
-        )
-    elif trend_cfg.mode == "ma-slope-band":
-        print(
-            "  trend:"
-            f" ma_window={trend_cfg.ma_window},"
-            f" slope_eps={trend_cfg.slope_eps},"
-            f" neutral_band={trend_cfg.neutral_band},"
-            f" slope_eps_mode={trend_cfg.slope_eps_mode},"
-            f" slope_eps_k={trend_cfg.slope_eps_k},"
-            f" slope_eps_window={trend_cfg.slope_eps_window},"
-            f" atr_period={trend_cfg.atr_period}"
-        )
+    if strategy_spec.supports_trend_filter:
+        print(f"  trend_filter={trend_cfg.mode}")
+        if trend_cfg.mode == "price-ma":
+            print(
+                "  trend:"
+                f" ma_window={trend_cfg.ma_window},"
+                f" neutral_band={trend_cfg.neutral_band}"
+            )
+        elif trend_cfg.mode == "ma-slope":
+            print(
+                "  trend:"
+                f" ma_window={trend_cfg.ma_window},"
+                f" slope_eps={trend_cfg.slope_eps},"
+                f" slope_eps_mode={trend_cfg.slope_eps_mode},"
+                f" slope_eps_k={trend_cfg.slope_eps_k},"
+                f" slope_eps_window={trend_cfg.slope_eps_window},"
+                f" atr_period={trend_cfg.atr_period}"
+            )
+        elif trend_cfg.mode == "ma-slope-band":
+            print(
+                "  trend:"
+                f" ma_window={trend_cfg.ma_window},"
+                f" slope_eps={trend_cfg.slope_eps},"
+                f" neutral_band={trend_cfg.neutral_band},"
+                f" slope_eps_mode={trend_cfg.slope_eps_mode},"
+                f" slope_eps_k={trend_cfg.slope_eps_k},"
+                f" slope_eps_window={trend_cfg.slope_eps_window},"
+                f" atr_period={trend_cfg.atr_period}"
+            )
+    else:
+        print("  trend_filter=(not supported by this strategy)")
 
     print(f"  adaptive_adx={adaptive_adx_cfg.enabled}")
     if adaptive_adx_cfg.enabled:
@@ -596,28 +642,36 @@ def print_run_config(
             f" loss_streak_trigger={loss_brake_cfg.loss_streak_trigger},"
             f" skip_entries_after_trigger={loss_brake_cfg.skip_entries_after_trigger}"
         )
-    print(f"  reaccel_exit={reaccel_exit_cfg.enabled}")
-    if reaccel_exit_cfg.enabled:
-        print(
-            "  reaccel_exit_cfg:"
-            f" threshold={reaccel_exit_cfg.threshold},"
-            f" consecutive_bars={reaccel_exit_cfg.consecutive_bars},"
-            f" min_loss_pips={reaccel_exit_cfg.min_loss_pips}"
-        )
+    if strategy_spec.supports_reaccel_exit:
+        print(f"  reaccel_exit={reaccel_exit_cfg.enabled}")
+        if reaccel_exit_cfg.enabled:
+            print(
+                "  reaccel_exit_cfg:"
+                f" threshold={reaccel_exit_cfg.threshold},"
+                f" consecutive_bars={reaccel_exit_cfg.consecutive_bars},"
+                f" min_loss_pips={reaccel_exit_cfg.min_loss_pips}"
+            )
+    else:
+        print("  reaccel_exit=(not supported by this strategy)")
 
 
-def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Run signal generation and simple backtest.")
+def strategy_choices_help() -> str:
+    choices = ", ".join(f"{name}" for name in sorted(STRATEGY_SPECS))
+    return f"Strategy name ({choices}, default: {DEFAULT_STRATEGY})"
+
+
+def add_common_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--csv", default=DEFAULT_CSV_PATH, help=f"Path to OHLCV CSV (default: {DEFAULT_CSV_PATH})")
     parser.add_argument("--trades-out", default=None, help="Path to output trade history CSV (default: <input_stem>_trades.csv)")
-
+    parser.add_argument("--strategy", choices=sorted(STRATEGY_SPECS), default=DEFAULT_STRATEGY, help=strategy_choices_help())
+    parser.add_argument("--side", choices=["both", "long", "short"], default="both", help="Trade side selection (default: both)")
     parser.add_argument("--pip-size", type=float, default=DEFAULT_BACKTEST_CONFIG.pip_size, help=f"Pip size of the instrument (default: {DEFAULT_BACKTEST_CONFIG.pip_size})")
     parser.add_argument("--spread-pips", type=float, default=DEFAULT_BACKTEST_CONFIG.spread_pips, help=f"Spread in pips (default: {DEFAULT_BACKTEST_CONFIG.spread_pips})")
     parser.add_argument("--sl-pips", type=float, default=DEFAULT_BACKTEST_CONFIG.sl_pips, help=f"Stop-loss in pips (default: {DEFAULT_BACKTEST_CONFIG.sl_pips})")
     parser.add_argument("--tp-pips", type=float, default=DEFAULT_BACKTEST_CONFIG.tp_pips, help=f"Take-profit in pips (default: {DEFAULT_BACKTEST_CONFIG.tp_pips})")
 
-    parser.add_argument("--side", choices=["both", "long", "short"], default="both", help="Trade side selection (default: both)")
 
+def add_vol_stall_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--span", type=int, default=DEFAULT_SIGNAL_CONFIG.span, help=f"EWMA span for variance estimation (default: {DEFAULT_SIGNAL_CONFIG.span})")
     parser.add_argument("--qwin", type=int, default=DEFAULT_SIGNAL_CONFIG.qwin, help=f"Rolling window for overheat quantile (default: {DEFAULT_SIGNAL_CONFIG.qwin})")
     parser.add_argument("--quantile", type=float, default=DEFAULT_SIGNAL_CONFIG.quantile, help=f"Overheat quantile threshold (default: {DEFAULT_SIGNAL_CONFIG.quantile})")
@@ -626,6 +680,24 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--long-close-pos-max", type=float, default=DEFAULT_SIGNAL_CONFIG.long_close_pos_max, help=f"Long signal close-position upper bound (default: {DEFAULT_SIGNAL_CONFIG.long_close_pos_max})")
     parser.add_argument("--short-close-pos-min", type=float, default=DEFAULT_SIGNAL_CONFIG.short_close_pos_min, help=f"Short signal close-position lower bound (default: {DEFAULT_SIGNAL_CONFIG.short_close_pos_min})")
 
+
+def add_ma_cross_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--ma-cross-fast-window", type=int, default=DEFAULT_MA_CROSS_CONFIG.fast_window, help=f"Fast MA window for ma-cross strategy (default: {DEFAULT_MA_CROSS_CONFIG.fast_window})")
+    parser.add_argument("--ma-cross-slow-window", type=int, default=DEFAULT_MA_CROSS_CONFIG.slow_window, help=f"Slow MA window for ma-cross strategy (default: {DEFAULT_MA_CROSS_CONFIG.slow_window})")
+    parser.add_argument("--ma-cross-min-gap", type=float, default=DEFAULT_MA_CROSS_CONFIG.min_gap, help=f"Minimum MA gap to trigger entry in ma-cross strategy (default: {DEFAULT_MA_CROSS_CONFIG.min_gap})")
+
+
+def add_regime_filter_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--regime-filter", choices=["none", "u-compress", "u-breakout"], default=DEFAULT_REGIME_CONFIG.mode, help=f"Regime filter mode (default: {DEFAULT_REGIME_CONFIG.mode})")
+    parser.add_argument("--u-window", type=int, default=DEFAULT_REGIME_CONFIG.u_window, help=f"Rolling window for u-compression filter (default: {DEFAULT_REGIME_CONFIG.u_window})")
+    parser.add_argument("--u-min-periods", type=int, default=DEFAULT_REGIME_CONFIG.u_min_periods, help=f"Min periods for rolling quantile in u filter (default: {DEFAULT_REGIME_CONFIG.u_min_periods})")
+    parser.add_argument("--u-compress-quantile", type=float, default=DEFAULT_REGIME_CONFIG.u_compress_quantile, help=f"Compression quantile in u filter (default: {DEFAULT_REGIME_CONFIG.u_compress_quantile})")
+    parser.add_argument("--u-compress-lookback", type=int, default=DEFAULT_REGIME_CONFIG.u_compress_lookback, help=f"Compression lookback in bars for u-compress mode (default: {DEFAULT_REGIME_CONFIG.u_compress_lookback})")
+    parser.add_argument("--u-compress-min-ratio", type=float, default=DEFAULT_REGIME_CONFIG.u_compress_min_ratio, help=f"Compression min ratio in lookback for u-compress mode (default: {DEFAULT_REGIME_CONFIG.u_compress_min_ratio})")
+    parser.add_argument("--u-breakout-window", type=int, default=DEFAULT_REGIME_CONFIG.u_breakout_window, help=f"Bars allowed after leaving compression for u-breakout mode (default: {DEFAULT_REGIME_CONFIG.u_breakout_window})")
+
+
+def add_trend_filter_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--trend-filter", choices=["none", "price-ma", "ma-slope", "ma-slope-band"], default=DEFAULT_TREND_CONFIG.mode, help=f"Trend direction filter mode (default: {DEFAULT_TREND_CONFIG.mode})")
     parser.add_argument("--trend-ma-window", type=int, default=DEFAULT_TREND_CONFIG.ma_window, help=f"MA window used by trend filter (default: {DEFAULT_TREND_CONFIG.ma_window})")
     parser.add_argument("--trend-neutral-band", type=float, default=DEFAULT_TREND_CONFIG.neutral_band, help=f"Neutral band ratio around MA for price-ma/mixed mode (default: {DEFAULT_TREND_CONFIG.neutral_band})")
@@ -635,14 +707,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--trend-slope-eps-window", type=int, default=DEFAULT_TREND_CONFIG.slope_eps_window, help=f"Rolling window for sigma epsilon mode (default: {DEFAULT_TREND_CONFIG.slope_eps_window})")
     parser.add_argument("--trend-atr-period", type=int, default=DEFAULT_TREND_CONFIG.atr_period, help=f"ATR period for atr epsilon mode (default: {DEFAULT_TREND_CONFIG.atr_period})")
 
-    parser.add_argument("--regime-filter", choices=["none", "u-compress", "u-breakout"], default=DEFAULT_REGIME_CONFIG.mode, help=f"Regime filter mode (default: {DEFAULT_REGIME_CONFIG.mode})")
-    parser.add_argument("--u-window", type=int, default=DEFAULT_REGIME_CONFIG.u_window, help=f"Rolling window for u-compression filter (default: {DEFAULT_REGIME_CONFIG.u_window})")
-    parser.add_argument("--u-min-periods", type=int, default=DEFAULT_REGIME_CONFIG.u_min_periods, help=f"Min periods for rolling quantile in u filter (default: {DEFAULT_REGIME_CONFIG.u_min_periods})")
-    parser.add_argument("--u-compress-quantile", type=float, default=DEFAULT_REGIME_CONFIG.u_compress_quantile, help=f"Compression quantile in u filter (default: {DEFAULT_REGIME_CONFIG.u_compress_quantile})")
-    parser.add_argument("--u-compress-lookback", type=int, default=DEFAULT_REGIME_CONFIG.u_compress_lookback, help=f"Compression lookback in bars for u-compress mode (default: {DEFAULT_REGIME_CONFIG.u_compress_lookback})")
-    parser.add_argument("--u-compress-min-ratio", type=float, default=DEFAULT_REGIME_CONFIG.u_compress_min_ratio, help=f"Compression min ratio in lookback for u-compress mode (default: {DEFAULT_REGIME_CONFIG.u_compress_min_ratio})")
-    parser.add_argument("--u-breakout-window", type=int, default=DEFAULT_REGIME_CONFIG.u_breakout_window, help=f"Bars allowed after leaving compression for u-breakout mode (default: {DEFAULT_REGIME_CONFIG.u_breakout_window})")
 
+def add_adaptive_adx_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--adaptive-adx",
         action=argparse.BooleanOptionalAction,
@@ -655,6 +721,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--adx-high-th", type=float, default=DEFAULT_ADAPTIVE_ADX_CONFIG.adx_high_th, help=f"High ADX threshold for TP boost (default: {DEFAULT_ADAPTIVE_ADX_CONFIG.adx_high_th})")
     parser.add_argument("--low-adx-size", type=float, default=DEFAULT_ADAPTIVE_ADX_CONFIG.low_adx_size, help=f"Position size multiplier when ADX < low threshold (default: {DEFAULT_ADAPTIVE_ADX_CONFIG.low_adx_size})")
     parser.add_argument("--high-adx-tp-boost", type=float, default=DEFAULT_ADAPTIVE_ADX_CONFIG.high_adx_tp_boost, help=f"TP multiplier when ADX > high threshold (default: {DEFAULT_ADAPTIVE_ADX_CONFIG.high_adx_tp_boost})")
+
+
+def add_loss_brake_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--loss-brake",
         action=argparse.BooleanOptionalAction,
@@ -676,6 +745,9 @@ def parse_args() -> argparse.Namespace:
         help="Skip this many next entry opportunities after brake trigger "
         f"(default: {DEFAULT_LOSS_BRAKE_CONFIG.skip_entries_after_trigger})",
     )
+
+
+def add_reaccel_exit_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--reaccel-exit",
         action=argparse.BooleanOptionalAction,
@@ -705,48 +777,114 @@ def parse_args() -> argparse.Namespace:
         f"(default: {DEFAULT_REACCEL_EXIT_CONFIG.min_loss_pips})",
     )
 
-    return parser.parse_args()
+
+def build_parser_for_strategy(strategy_name: str) -> argparse.ArgumentParser:
+    strategy_spec = STRATEGY_SPECS[strategy_name]
+    parser = argparse.ArgumentParser(description="Run strategy backtest with shared execution/risk engine.")
+    add_common_args(parser)
+    if strategy_name == "vol-stall":
+        add_vol_stall_args(parser)
+    elif strategy_name == "ma-cross":
+        add_ma_cross_args(parser)
+    else:
+        raise ValueError(f"Unsupported strategy: {strategy_name}")
+
+    if strategy_spec.supports_regime_filter:
+        add_regime_filter_args(parser)
+    if strategy_spec.supports_trend_filter:
+        add_trend_filter_args(parser)
+
+    add_adaptive_adx_args(parser)
+    add_loss_brake_args(parser)
+    if strategy_spec.supports_reaccel_exit:
+        add_reaccel_exit_args(parser)
+
+    return parser
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    if argv is None:
+        argv = sys.argv[1:]
+
+    bootstrap = argparse.ArgumentParser(add_help=False)
+    bootstrap.add_argument("--strategy", choices=sorted(STRATEGY_SPECS), default=DEFAULT_STRATEGY)
+    known, _ = bootstrap.parse_known_args(argv)
+    parser = build_parser_for_strategy(known.strategy)
+    return parser.parse_args(argv)
 
 
 def main() -> None:
     args = parse_args()
+    strategy_spec = STRATEGY_SPECS[args.strategy]
     csv_path = Path(args.csv)
     trades_out = Path(args.trades_out) if args.trades_out else csv_path.with_name(f"{csv_path.stem}_trades.csv")
 
-    signal_cfg = SignalConfig(
-        span=args.span,
-        qwin=args.qwin,
-        quantile=args.quantile,
-        min_periods=args.min_periods,
-        min_body_ratio=args.min_body_ratio,
-        long_close_pos_max=args.long_close_pos_max,
-        short_close_pos_min=args.short_close_pos_min,
-    )
+    signal_cfg: SignalConfig | None = None
+    ma_cross_cfg: MaCrossConfig | None = None
+    strategy_cfg_text = ""
+    accel_span: int | None = None
+
+    if args.strategy == "vol-stall":
+        signal_cfg = SignalConfig(
+            span=args.span,
+            qwin=args.qwin,
+            quantile=args.quantile,
+            min_periods=args.min_periods,
+            min_body_ratio=args.min_body_ratio,
+            long_close_pos_max=args.long_close_pos_max,
+            short_close_pos_min=args.short_close_pos_min,
+        )
+        strategy_cfg_text = (
+            f"span={signal_cfg.span}, qwin={signal_cfg.qwin}, quantile={signal_cfg.quantile}, "
+            f"min_periods={signal_cfg.min_periods}, min_body_ratio={signal_cfg.min_body_ratio}, "
+            f"long_close_pos_max={signal_cfg.long_close_pos_max}, short_close_pos_min={signal_cfg.short_close_pos_min}"
+        )
+        accel_span = signal_cfg.span
+    elif args.strategy == "ma-cross":
+        ma_cross_cfg = MaCrossConfig(
+            fast_window=args.ma_cross_fast_window,
+            slow_window=args.ma_cross_slow_window,
+            min_gap=args.ma_cross_min_gap,
+        )
+        strategy_cfg_text = (
+            f"fast_window={ma_cross_cfg.fast_window}, "
+            f"slow_window={ma_cross_cfg.slow_window}, min_gap={ma_cross_cfg.min_gap}"
+        )
+    else:
+        raise ValueError(f"Unsupported strategy: {args.strategy}")
+
     backtest_cfg = BacktestConfig(
         pip_size=args.pip_size,
         spread_pips=args.spread_pips,
         sl_pips=args.sl_pips,
         tp_pips=args.tp_pips,
     )
-    trend_cfg = TrendDirectionConfig(
-        mode=args.trend_filter,
-        ma_window=args.trend_ma_window,
-        neutral_band=args.trend_neutral_band,
-        slope_eps=args.trend_slope_eps,
-        slope_eps_mode=args.trend_slope_eps_mode,
-        slope_eps_k=args.trend_slope_eps_k,
-        slope_eps_window=args.trend_slope_eps_window,
-        atr_period=args.trend_atr_period,
-    )
-    regime_cfg = RegimeFilterConfig(
-        mode=args.regime_filter,
-        u_window=args.u_window,
-        u_min_periods=args.u_min_periods,
-        u_compress_quantile=args.u_compress_quantile,
-        u_compress_lookback=args.u_compress_lookback,
-        u_compress_min_ratio=args.u_compress_min_ratio,
-        u_breakout_window=args.u_breakout_window,
-    )
+
+    regime_cfg = RegimeFilterConfig(mode="none")
+    if strategy_spec.supports_regime_filter:
+        regime_cfg = RegimeFilterConfig(
+            mode=args.regime_filter,
+            u_window=args.u_window,
+            u_min_periods=args.u_min_periods,
+            u_compress_quantile=args.u_compress_quantile,
+            u_compress_lookback=args.u_compress_lookback,
+            u_compress_min_ratio=args.u_compress_min_ratio,
+            u_breakout_window=args.u_breakout_window,
+        )
+
+    trend_cfg = TrendDirectionConfig(mode="none")
+    if strategy_spec.supports_trend_filter:
+        trend_cfg = TrendDirectionConfig(
+            mode=args.trend_filter,
+            ma_window=args.trend_ma_window,
+            neutral_band=args.trend_neutral_band,
+            slope_eps=args.trend_slope_eps,
+            slope_eps_mode=args.trend_slope_eps_mode,
+            slope_eps_k=args.trend_slope_eps_k,
+            slope_eps_window=args.trend_slope_eps_window,
+            atr_period=args.trend_atr_period,
+        )
+
     adaptive_adx_cfg = AdaptiveAdxConfig(
         enabled=args.adaptive_adx,
         adx_period=args.adx_period,
@@ -760,12 +898,14 @@ def main() -> None:
         loss_streak_trigger=args.loss_streak_trigger,
         skip_entries_after_trigger=args.skip_entries_after_trigger,
     )
-    reaccel_exit_cfg = ReaccelExitConfig(
-        enabled=args.reaccel_exit,
-        threshold=args.reaccel_threshold,
-        consecutive_bars=args.reaccel_consecutive_bars,
-        min_loss_pips=args.reaccel_min_loss_pips,
-    )
+    reaccel_exit_cfg = ReaccelExitConfig(enabled=False)
+    if strategy_spec.supports_reaccel_exit:
+        reaccel_exit_cfg = ReaccelExitConfig(
+            enabled=args.reaccel_exit,
+            threshold=args.reaccel_threshold,
+            consecutive_bars=args.reaccel_consecutive_bars,
+            min_loss_pips=args.reaccel_min_loss_pips,
+        )
 
     if adaptive_adx_cfg.adx_low_th >= adaptive_adx_cfg.adx_high_th:
         raise ValueError("--adx-low-th must be smaller than --adx-high-th")
@@ -773,10 +913,15 @@ def main() -> None:
         raise ValueError("--loss-streak-trigger must be > 0")
     if loss_brake_cfg.skip_entries_after_trigger < 0:
         raise ValueError("--skip-entries-after-trigger must be >= 0")
-    if reaccel_exit_cfg.consecutive_bars <= 0:
-        raise ValueError("--reaccel-consecutive-bars must be > 0")
-    if reaccel_exit_cfg.min_loss_pips < 0:
-        raise ValueError("--reaccel-min-loss-pips must be >= 0")
+    if ma_cross_cfg is not None and ma_cross_cfg.fast_window >= ma_cross_cfg.slow_window:
+        raise ValueError("--ma-cross-fast-window must be smaller than --ma-cross-slow-window")
+    if strategy_spec.supports_reaccel_exit:
+        if reaccel_exit_cfg.consecutive_bars <= 0:
+            raise ValueError("--reaccel-consecutive-bars must be > 0")
+        if reaccel_exit_cfg.min_loss_pips < 0:
+            raise ValueError("--reaccel-min-loss-pips must be >= 0")
+    if reaccel_exit_cfg.enabled and accel_span is None:
+        raise ValueError(f"--reaccel-exit is not available for strategy={args.strategy}")
 
     df = load_ohlc(args.csv)
 
@@ -784,7 +929,8 @@ def main() -> None:
         csv_path=csv_path,
         trades_out=trades_out,
         side=args.side,
-        signal_cfg=signal_cfg,
+        strategy_spec=strategy_spec,
+        strategy_cfg_text=strategy_cfg_text,
         backtest_cfg=backtest_cfg,
         regime_cfg=regime_cfg,
         trend_cfg=trend_cfg,
@@ -793,20 +939,39 @@ def main() -> None:
         reaccel_exit_cfg=reaccel_exit_cfg,
     )
 
-    raw_long_signal, raw_short_signal = build_signals(df, signal_cfg)
-    long_signal, short_signal, regime_ok = apply_regime_filter(
-        df=df,
-        long_signal=raw_long_signal,
-        short_signal=raw_short_signal,
-        signal_cfg=signal_cfg,
-        regime_cfg=regime_cfg,
-    )
-    long_signal, short_signal, trend_ok = apply_trend_direction_filter(
-        df=df,
-        long_signal=long_signal,
-        short_signal=short_signal,
-        trend_cfg=trend_cfg,
-    )
+    if args.strategy == "vol-stall":
+        if signal_cfg is None:
+            raise RuntimeError("signal config must exist for vol-stall")
+        raw_long_signal, raw_short_signal = build_signals(df, signal_cfg)
+    elif args.strategy == "ma-cross":
+        if ma_cross_cfg is None:
+            raise RuntimeError("ma-cross config must exist for ma-cross strategy")
+        raw_long_signal, raw_short_signal = build_ma_cross_signals(df, ma_cross_cfg)
+    else:
+        raise ValueError(f"Unsupported strategy: {args.strategy}")
+
+    regime_ok = pd.Series(True, index=df.index)
+    long_signal = raw_long_signal
+    short_signal = raw_short_signal
+    if strategy_spec.supports_regime_filter:
+        if signal_cfg is None:
+            raise RuntimeError("regime filter needs signal config with span")
+        long_signal, short_signal, regime_ok = apply_regime_filter(
+            df=df,
+            long_signal=raw_long_signal,
+            short_signal=raw_short_signal,
+            signal_cfg=signal_cfg,
+            regime_cfg=regime_cfg,
+        )
+
+    trend_ok = pd.Series(True, index=df.index)
+    if strategy_spec.supports_trend_filter:
+        long_signal, short_signal, trend_ok = apply_trend_direction_filter(
+            df=df,
+            long_signal=long_signal,
+            short_signal=short_signal,
+            trend_cfg=trend_cfg,
+        )
 
     if args.side == "long":
         short_signal = pd.Series(False, index=short_signal.index)
@@ -814,7 +979,7 @@ def main() -> None:
         long_signal = pd.Series(False, index=long_signal.index)
 
     adx_series = compute_adx(df, adaptive_adx_cfg.adx_period) if adaptive_adx_cfg.enabled else None
-    accel_series = compute_acceleration_series(df, span=signal_cfg.span) if reaccel_exit_cfg.enabled else None
+    accel_series = compute_acceleration_series(df, span=accel_span) if reaccel_exit_cfg.enabled else None
 
     trades = run_backtest(
         df=df,
@@ -833,7 +998,7 @@ def main() -> None:
     if args.side != "both":
         print(f"Side mode: {args.side}")
 
-    if regime_cfg.mode != "none":
+    if strategy_spec.supports_regime_filter and regime_cfg.mode != "none":
         blocked = int((~regime_ok).sum())
         if regime_cfg.mode == "u-compress":
             print(
@@ -850,7 +1015,7 @@ def main() -> None:
                 f"blocked bars: {blocked}"
             )
 
-    if trend_cfg.mode != "none":
+    if strategy_spec.supports_trend_filter and trend_cfg.mode != "none":
         trend_blocked = int((~trend_ok).sum())
         if trend_cfg.mode == "price-ma":
             print(
@@ -891,7 +1056,7 @@ def main() -> None:
             f"trigger={loss_brake_cfg.loss_streak_trigger}, "
             f"skip_entries={loss_brake_cfg.skip_entries_after_trigger}"
         )
-    if reaccel_exit_cfg.enabled:
+    if strategy_spec.supports_reaccel_exit and reaccel_exit_cfg.enabled:
         print(
             "Reaccel Exit: "
             f"threshold={reaccel_exit_cfg.threshold}, "
