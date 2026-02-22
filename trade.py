@@ -321,10 +321,13 @@ def print_summary(long_signal: pd.Series, short_signal: pd.Series, trades: pd.Da
 
     trade_count = len(pnls)
     total_pnl = float(pnls.sum())
+    eq_pips = trades["pnl_pips"].cumsum()
+    max_dd_pips = float((eq_pips - eq_pips.cummax()).min())
     print("Trades:", trade_count)
     print("Win rate:", round(win_rate, SUMMARY_DECIMALS))
     print("Profit factor:", round(profit_factor, SUMMARY_DECIMALS))
     print("Total PnL:", round(total_pnl, SUMMARY_DECIMALS))
+    print("MaxDD (pips):", round(max_dd_pips, SUMMARY_DECIMALS))
 
 
 def print_run_config(
