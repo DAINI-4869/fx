@@ -4,6 +4,7 @@ import argparse
 import concurrent.futures
 import csv
 import datetime as dt
+import json
 import lzma
 import socket
 import struct
@@ -63,6 +64,7 @@ def fetch_hour_ticks(
     hour_start: dt.datetime,
     timeout: float = 20.0,
     retries: int = 3,
+    timeframe_minutes: int = 5,
 ) -> dict[dt.datetime, Bar]:
     url = hour_url(symbol, hour_start)
     request = urllib.request.Request(url, headers={"User-Agent": "python-fx-datacatch/1.0"})
@@ -100,8 +102,9 @@ def fetch_hour_ticks(
                     timestamp = hour_start + dt.timedelta(milliseconds=ms)
                     mid = ((ask_raw + bid_raw) / 2.0) / scale
                     volume = float(ask_vol + bid_vol)
+                    minute_bucket = (timestamp.minute // timeframe_minutes) * timeframe_minutes
                     bucket_start = timestamp.replace(
-                        minute=(timestamp.minute // 5) * 5,
+                        minute=minute_bucket,
                         second=0,
                         microsecond=0,
                     )
@@ -173,6 +176,7 @@ def fetch_hours(
     workers: int,
     timeout: float,
     retries: int,
+    timeframe_minutes: int,
     progress_every: int = 100,
     progress_prefix: str = "Progress",
 ) -> tuple[dict[dt.datetime, Bar], list[dt.datetime]]:
@@ -182,7 +186,8 @@ def fetch_hours(
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
         futures = {
-            executor.submit(fetch_hour_ticks, symbol, h, timeout, retries): h for h in hours
+            executor.submit(fetch_hour_ticks, symbol, h, timeout, retries, timeframe_minutes): h
+            for h in hours
         }
         total = len(futures)
         for future in concurrent.futures.as_completed(futures):
@@ -207,6 +212,88 @@ def write_failed_hours(path: str, failed_hours: list[dt.datetime]) -> None:
             f.write(f"{hour.isoformat()}\n")
 
 
+def parse_utc_datetime(value: str) -> dt.datetime:
+    text = value.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    parsed = dt.datetime.fromisoformat(text)
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=dt.timezone.utc)
+    return parsed.astimezone(dt.timezone.utc)
+
+
+def to_hour_floor(ts: dt.datetime) -> dt.datetime:
+    return ts.astimezone(dt.timezone.utc).replace(minute=0, second=0, microsecond=0)
+
+
+def summarize_quality(
+    bars: dict[dt.datetime, Bar],
+    timeframe_minutes: int,
+    max_gap_examples: int = 10,
+) -> dict[str, object]:
+    gap_step = dt.timedelta(minutes=timeframe_minutes)
+    if not bars:
+        return {
+            "bar_count": 0,
+            "start": None,
+            "end": None,
+            "non_step_gaps": 0,
+            "missing_bars_total": 0,
+            "weekday_gaps_gt30m": 0,
+            "weekday_missing_bars": 0,
+            "gap_examples": [],
+        }
+
+    ts = sorted(bars.keys())
+    non_5m_gaps = 0
+    missing_bars_total = 0
+    weekday_gaps_gt30m = 0
+    weekday_missing_bars = 0
+    gap_examples: list[dict[str, object]] = []
+
+    for prev, cur in zip(ts, ts[1:]):
+        delta = cur - prev
+        if delta != gap_step:
+            non_5m_gaps += 1
+            missing = int(delta.total_seconds() // gap_step.total_seconds()) - 1
+            if missing > 0:
+                missing_bars_total += missing
+                if len(gap_examples) < max_gap_examples:
+                    gap_examples.append(
+                        {
+                            "from": prev.isoformat(),
+                            "to": cur.isoformat(),
+                            "delta_minutes": int(delta.total_seconds() // 60),
+                            "missing_bars": missing,
+                        }
+                    )
+            if delta > dt.timedelta(minutes=30) and prev.weekday() < 5 and cur.weekday() < 5:
+                weekday_gaps_gt30m += 1
+                if missing > 0:
+                    weekday_missing_bars += missing
+
+    return {
+        "bar_count": len(ts),
+        "start": ts[0],
+        "end": ts[-1],
+        "non_step_gaps": non_5m_gaps,
+        "missing_bars_total": missing_bars_total,
+        "weekday_gaps_gt30m": weekday_gaps_gt30m,
+        "weekday_missing_bars": weekday_missing_bars,
+        "gap_examples": gap_examples,
+    }
+
+
+def write_quality_report(path: str, quality: dict[str, object]) -> None:
+    serializable = dict(quality)
+    if isinstance(serializable.get("start"), dt.datetime):
+        serializable["start"] = serializable["start"].isoformat()
+    if isinstance(serializable.get("end"), dt.datetime):
+        serializable["end"] = serializable["end"].isoformat()
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(serializable, f, ensure_ascii=True, indent=2)
+
+
 def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Fetch 1 year of Dukascopy ticks and build 5-minute OHLCV CSV."
@@ -220,7 +307,23 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         "--months", type=float, default=None, help="How many months back to fetch (e.g. 1.0)"
     )
     parser.add_argument(
+        "--start",
+        default=None,
+        help="UTC start datetime (ISO-8601, e.g. 2025-01-01T00:00:00Z)",
+    )
+    parser.add_argument(
+        "--end",
+        default=None,
+        help="UTC end datetime (ISO-8601, e.g. 2026-01-01T00:00:00Z)",
+    )
+    parser.add_argument(
         "--workers", type=int, default=12, help="Concurrent hourly downloads (default: 12)"
+    )
+    parser.add_argument(
+        "--timeframe-minutes",
+        type=int,
+        default=5,
+        help="Bar timeframe in minutes, must divide 60 (default: 5)",
     )
     parser.add_argument(
         "--retries",
@@ -260,28 +363,49 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         default=None,
         help="Optional path to write remaining failed hours list (default: <output>_failed_hours.txt)",
     )
+    parser.add_argument(
+        "--quality-out",
+        default=None,
+        help="Optional path to write quality report JSON (default: <output>_quality.json)",
+    )
     return parser.parse_args(argv)
 
 
 def main(argv: list[str]) -> int:
     args = parse_args(argv)
-    now = dt.datetime.now(dt.timezone.utc).replace(minute=0, second=0, microsecond=0)
-    if args.months is not None:
-        days_back = int(round(args.months * 30))
-    elif args.years is not None:
-        days_back = int(round(args.years * 365))
-    else:
-        days_back = 365
+    if args.timeframe_minutes <= 0 or 60 % args.timeframe_minutes != 0:
+        raise ValueError("--timeframe-minutes must be a positive divisor of 60")
 
-    start = now - dt.timedelta(days=days_back)
-    hours = hour_range(start, now + dt.timedelta(hours=1))
+    now = dt.datetime.now(dt.timezone.utc).replace(minute=0, second=0, microsecond=0)
+    if args.start is not None or args.end is not None:
+        end_ts = parse_utc_datetime(args.end) if args.end else now
+        end_exclusive = to_hour_floor(end_ts) + dt.timedelta(hours=1)
+        if args.start:
+            start = to_hour_floor(parse_utc_datetime(args.start))
+        else:
+            start = end_exclusive - dt.timedelta(days=365)
+    else:
+        if args.months is not None:
+            days_back = int(round(args.months * 30))
+        elif args.years is not None:
+            days_back = int(round(args.years * 365))
+        else:
+            days_back = 365
+        start = now - dt.timedelta(days=days_back)
+        end_exclusive = now + dt.timedelta(hours=1)
+
+    if start >= end_exclusive:
+        raise ValueError(f"Invalid range: start={start.isoformat()} end_exclusive={end_exclusive.isoformat()}")
+
+    hours = hour_range(start, end_exclusive)
 
     print(
-        f"Fetching {args.symbol} ticks from {start.isoformat()} to {(now + dt.timedelta(hours=1)).isoformat()}",
+        f"Fetching {args.symbol} ticks from {start.isoformat()} to {end_exclusive.isoformat()}",
         flush=True,
     )
     print(f"Hourly files: {len(hours)} / workers: {args.workers}", flush=True)
     print(f"Timeout: {args.timeout}s / retries per hour: {args.retries}", flush=True)
+    print(f"Timeframe: {args.timeframe_minutes}m", flush=True)
 
     bars_all, failed_hours = fetch_hours(
         symbol=args.symbol,
@@ -289,6 +413,7 @@ def main(argv: list[str]) -> int:
         workers=args.workers,
         timeout=args.timeout,
         retries=args.retries,
+        timeframe_minutes=args.timeframe_minutes,
         progress_prefix="Progress",
     )
 
@@ -308,6 +433,7 @@ def main(argv: list[str]) -> int:
             workers=args.recovery_workers,
             timeout=args.timeout,
             retries=args.recovery_retries,
+            timeframe_minutes=args.timeframe_minutes,
             progress_prefix=f"Recovery {p}",
             progress_every=20,
         )
@@ -316,6 +442,28 @@ def main(argv: list[str]) -> int:
 
     written = write_csv(args.output, bars_all)
     print(f"Wrote {written} bars to {args.output}", flush=True)
+    quality = summarize_quality(
+        bars=bars_all,
+        timeframe_minutes=args.timeframe_minutes,
+    )
+    print(
+        "Quality: "
+        f"bars={quality['bar_count']}, "
+        f"start={quality['start']}, "
+        f"end={quality['end']}, "
+        f"non_{args.timeframe_minutes}m_gaps={quality['non_step_gaps']}, "
+        f"missing_bars_total={quality['missing_bars_total']}, "
+        f"weekday_gaps_gt30m={quality['weekday_gaps_gt30m']}, "
+        f"weekday_missing_bars={quality['weekday_missing_bars']}",
+        flush=True,
+    )
+    quality_out = (
+        args.quality_out
+        if args.quality_out
+        else str(Path(args.output).with_name(f"{Path(args.output).stem}_quality.json"))
+    )
+    write_quality_report(quality_out, quality)
+    print(f"Quality report written to: {quality_out}", flush=True)
     if remaining:
         failed_out = (
             args.failed_hours_out
