@@ -268,6 +268,12 @@ def parse_args() -> argparse.Namespace:
         help="Take-profit in pips (default: 10.0)",
     )
     parser.add_argument(
+        "--side",
+        choices=["both", "long", "short"],
+        default="both",
+        help="Trade side selection (default: both)",
+    )
+    parser.add_argument(
         "--regime-filter",
         choices=["none", "u-compress", "u-breakout"],
         default="none",
@@ -340,9 +346,16 @@ def main() -> None:
         signal_cfg=signal_cfg,
         regime_cfg=regime_cfg,
     )
+    if args.side == "long":
+        short_signal = pd.Series(False, index=short_signal.index)
+    elif args.side == "short":
+        long_signal = pd.Series(False, index=long_signal.index)
+
     trades = run_backtest(df, long_signal, short_signal, backtest_cfg)
     trades.to_csv(trades_out, index=False)
     print(f"Trade history written to: {trades_out}")
+    if args.side != "both":
+        print(f"Side mode: {args.side}")
     if regime_cfg.mode != "none":
         blocked = int((~regime_ok).sum())
         if regime_cfg.mode == "u-compress":
