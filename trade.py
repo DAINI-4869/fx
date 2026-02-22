@@ -59,12 +59,12 @@ class BacktestConfig:
 
 @dataclass(frozen=True)
 class AdaptiveAdxConfig:
-    enabled: bool = False
+    enabled: bool = True
     adx_period: int = 14
     adx_low_th: float = 18.0
     adx_high_th: float = 30.0
-    low_adx_size: float = 0.5
-    high_adx_tp_boost: float = 1.5
+    low_adx_size: float = 0.6
+    high_adx_tp_boost: float = 1.2
 
 
 DEFAULT_SIGNAL_CONFIG = SignalConfig()
@@ -517,7 +517,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--u-compress-min-ratio", type=float, default=DEFAULT_REGIME_CONFIG.u_compress_min_ratio, help=f"Compression min ratio in lookback for u-compress mode (default: {DEFAULT_REGIME_CONFIG.u_compress_min_ratio})")
     parser.add_argument("--u-breakout-window", type=int, default=DEFAULT_REGIME_CONFIG.u_breakout_window, help=f"Bars allowed after leaving compression for u-breakout mode (default: {DEFAULT_REGIME_CONFIG.u_breakout_window})")
 
-    parser.add_argument("--adaptive-adx", action="store_true", help="Enable ADX-based adaptive sizing/TP")
+    parser.add_argument(
+        "--adaptive-adx",
+        action=argparse.BooleanOptionalAction,
+        default=DEFAULT_ADAPTIVE_ADX_CONFIG.enabled,
+        help="Enable/disable ADX-based adaptive sizing/TP "
+        f"(default: {DEFAULT_ADAPTIVE_ADX_CONFIG.enabled})",
+    )
     parser.add_argument("--adx-period", type=int, default=DEFAULT_ADAPTIVE_ADX_CONFIG.adx_period, help=f"ADX period for adaptive mode (default: {DEFAULT_ADAPTIVE_ADX_CONFIG.adx_period})")
     parser.add_argument("--adx-low-th", type=float, default=DEFAULT_ADAPTIVE_ADX_CONFIG.adx_low_th, help=f"Low ADX threshold for size reduction (default: {DEFAULT_ADAPTIVE_ADX_CONFIG.adx_low_th})")
     parser.add_argument("--adx-high-th", type=float, default=DEFAULT_ADAPTIVE_ADX_CONFIG.adx_high_th, help=f"High ADX threshold for TP boost (default: {DEFAULT_ADAPTIVE_ADX_CONFIG.adx_high_th})")
