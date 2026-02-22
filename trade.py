@@ -24,7 +24,7 @@ class SignalConfig:
 
 @dataclass(frozen=True)
 class RegimeFilterConfig:
-    mode: str = "none"  # none | u-compress | u-breakout
+    mode: str = "u-breakout"  # none | u-compress | u-breakout
     u_window: int = 200
     u_min_periods: int = 50
     u_compress_quantile: float = 0.35
@@ -34,11 +34,19 @@ class RegimeFilterConfig:
 
 
 @dataclass(frozen=True)
+class TrendDirectionConfig:
+    mode: str = "price-ma"  # none | price-ma | ma-slope
+    ma_window: int = 288
+    neutral_band: float = 0.001
+    slope_eps: float = 0.0
+
+
+@dataclass(frozen=True)
 class BacktestConfig:
     pip_size: float = 0.01  # USDJPY
     spread_pips: float = 0.2
     sl_pips: float = 30
-    tp_pips: float = 20
+    tp_pips: float = 25
 
     @property
     def spread(self) -> float:
@@ -47,6 +55,7 @@ class BacktestConfig:
 
 DEFAULT_SIGNAL_CONFIG = SignalConfig()
 DEFAULT_REGIME_CONFIG = RegimeFilterConfig()
+DEFAULT_TREND_CONFIG = TrendDirectionConfig()
 DEFAULT_BACKTEST_CONFIG = BacktestConfig()
 
 
@@ -147,6 +156,39 @@ def apply_regime_filter(
         return (long_signal & regime_ok), (short_signal & regime_ok), regime_ok
 
     raise ValueError(f"Unsupported regime filter mode: {regime_cfg.mode}")
+
+
+def apply_trend_direction_filter(
+    df: pd.DataFrame,
+    long_signal: pd.Series,
+    short_signal: pd.Series,
+    trend_cfg: TrendDirectionConfig,
+) -> tuple[pd.Series, pd.Series, pd.Series]:
+    if trend_cfg.mode == "none":
+        allowed = pd.Series(True, index=df.index)
+        return long_signal, short_signal, allowed
+
+    close = df["close"]
+    ma = close.rolling(trend_cfg.ma_window, min_periods=trend_cfg.ma_window).mean()
+
+    if trend_cfg.mode == "price-ma":
+        upper = ma * (1.0 + trend_cfg.neutral_band)
+        lower = ma * (1.0 - trend_cfg.neutral_band)
+        trend_up = close > upper
+        trend_down = close < lower
+    elif trend_cfg.mode == "ma-slope":
+        slope = ma.diff()
+        trend_up = slope > trend_cfg.slope_eps
+        trend_down = slope < -trend_cfg.slope_eps
+    else:
+        raise ValueError(f"Unsupported trend filter mode: {trend_cfg.mode}")
+
+    trend_up = trend_up.fillna(False)
+    trend_down = trend_down.fillna(False)
+    filtered_long = (long_signal & trend_up).fillna(False)
+    filtered_short = (short_signal & trend_down).fillna(False)
+    allowed = (trend_up | trend_down).fillna(False)
+    return filtered_long, filtered_short, allowed
 
 
 def run_backtest(
@@ -262,6 +304,7 @@ def print_run_config(
     signal_cfg: SignalConfig,
     backtest_cfg: BacktestConfig,
     regime_cfg: RegimeFilterConfig,
+    trend_cfg: TrendDirectionConfig,
 ) -> None:
     print("Run config:")
     print(f"  csv={csv_path}")
@@ -302,6 +345,19 @@ def print_run_config(
             f" u_min_periods={regime_cfg.u_min_periods},"
             f" u_compress_quantile={regime_cfg.u_compress_quantile},"
             f" u_breakout_window={regime_cfg.u_breakout_window}"
+        )
+    print(f"  trend_filter={trend_cfg.mode}")
+    if trend_cfg.mode == "price-ma":
+        print(
+            "  trend:"
+            f" ma_window={trend_cfg.ma_window},"
+            f" neutral_band={trend_cfg.neutral_band}"
+        )
+    elif trend_cfg.mode == "ma-slope":
+        print(
+            "  trend:"
+            f" ma_window={trend_cfg.ma_window},"
+            f" slope_eps={trend_cfg.slope_eps}"
         )
 
 
@@ -390,6 +446,31 @@ def parse_args() -> argparse.Namespace:
         help=f"Short signal close-position lower bound (default: {DEFAULT_SIGNAL_CONFIG.short_close_pos_min})",
     )
     parser.add_argument(
+        "--trend-filter",
+        choices=["none", "price-ma", "ma-slope"],
+        default=DEFAULT_TREND_CONFIG.mode,
+        help=f"Trend direction filter mode (default: {DEFAULT_TREND_CONFIG.mode})",
+    )
+    parser.add_argument(
+        "--trend-ma-window",
+        type=int,
+        default=DEFAULT_TREND_CONFIG.ma_window,
+        help=f"MA window used by trend filter (default: {DEFAULT_TREND_CONFIG.ma_window})",
+    )
+    parser.add_argument(
+        "--trend-neutral-band",
+        type=float,
+        default=DEFAULT_TREND_CONFIG.neutral_band,
+        help="Neutral band ratio around MA for price-ma mode "
+        f"(default: {DEFAULT_TREND_CONFIG.neutral_band})",
+    )
+    parser.add_argument(
+        "--trend-slope-eps",
+        type=float,
+        default=DEFAULT_TREND_CONFIG.slope_eps,
+        help=f"Slope epsilon for ma-slope mode (default: {DEFAULT_TREND_CONFIG.slope_eps})",
+    )
+    parser.add_argument(
         "--regime-filter",
         choices=["none", "u-compress", "u-breakout"],
         default=DEFAULT_REGIME_CONFIG.mode,
@@ -470,6 +551,12 @@ def main() -> None:
         u_compress_min_ratio=args.u_compress_min_ratio,
         u_breakout_window=args.u_breakout_window,
     )
+    trend_cfg = TrendDirectionConfig(
+        mode=args.trend_filter,
+        ma_window=args.trend_ma_window,
+        neutral_band=args.trend_neutral_band,
+        slope_eps=args.trend_slope_eps,
+    )
     print_run_config(
         csv_path=csv_path,
         trades_out=trades_out,
@@ -477,6 +564,7 @@ def main() -> None:
         signal_cfg=signal_cfg,
         backtest_cfg=backtest_cfg,
         regime_cfg=regime_cfg,
+        trend_cfg=trend_cfg,
     )
 
     raw_long_signal, raw_short_signal = build_signals(df, signal_cfg)
@@ -486,6 +574,12 @@ def main() -> None:
         short_signal=raw_short_signal,
         signal_cfg=signal_cfg,
         regime_cfg=regime_cfg,
+    )
+    long_signal, short_signal, trend_ok = apply_trend_direction_filter(
+        df=df,
+        long_signal=long_signal,
+        short_signal=short_signal,
+        trend_cfg=trend_cfg,
     )
     if args.side == "long":
         short_signal = pd.Series(False, index=short_signal.index)
@@ -512,6 +606,20 @@ def main() -> None:
                 f"(u_window={regime_cfg.u_window}, compress_q={regime_cfg.u_compress_quantile}, "
                 f"breakout_window={regime_cfg.u_breakout_window}) "
                 f"blocked bars: {blocked}",
+            )
+    if trend_cfg.mode != "none":
+        trend_blocked = int((~trend_ok).sum())
+        if trend_cfg.mode == "price-ma":
+            print(
+                f"Trend filter: {trend_cfg.mode} "
+                f"(ma_window={trend_cfg.ma_window}, neutral_band={trend_cfg.neutral_band}) "
+                f"blocked bars: {trend_blocked}",
+            )
+        else:
+            print(
+                f"Trend filter: {trend_cfg.mode} "
+                f"(ma_window={trend_cfg.ma_window}, slope_eps={trend_cfg.slope_eps}) "
+                f"blocked bars: {trend_blocked}",
             )
     print_summary(long_signal, short_signal, trades)
 
