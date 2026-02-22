@@ -21,12 +21,13 @@ class SignalConfig:
 
 @dataclass(frozen=True)
 class RegimeFilterConfig:
-    mode: str = "none"  # none | u-compress
+    mode: str = "none"  # none | u-compress | u-breakout
     u_window: int = 200
     u_min_periods: int = 50
     u_compress_quantile: float = 0.35
     u_compress_lookback: int = 96
     u_compress_min_ratio: float = 0.2
+    u_breakout_window: int = 24
 
 
 @dataclass(frozen=True)
@@ -118,6 +119,23 @@ def apply_regime_filter(
             .mean()
         )
         regime_ok = (compress_ratio_recent >= regime_cfg.u_compress_min_ratio).fillna(False)
+        return (long_signal & regime_ok), (short_signal & regime_ok), regime_ok
+
+    if regime_cfg.mode == "u-breakout":
+        u_series = compute_u_series(df, span=signal_cfg.span)
+        u_low_q = u_series.rolling(
+            regime_cfg.u_window,
+            min_periods=regime_cfg.u_min_periods,
+        ).quantile(regime_cfg.u_compress_quantile)
+        compress_now = (u_series <= u_low_q).fillna(False)
+        just_left_compress = (~compress_now) & compress_now.shift(1).fillna(False)
+        regime_ok = (
+            just_left_compress.shift(1)
+            .rolling(regime_cfg.u_breakout_window, min_periods=1)
+            .max()
+            .fillna(False)
+            .astype(bool)
+        )
         return (long_signal & regime_ok), (short_signal & regime_ok), regime_ok
 
     raise ValueError(f"Unsupported regime filter mode: {regime_cfg.mode}")
@@ -251,7 +269,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--regime-filter",
-        choices=["none", "u-compress"],
+        choices=["none", "u-compress", "u-breakout"],
         default="none",
         help="Regime filter mode (default: none)",
     )
@@ -285,6 +303,12 @@ def parse_args() -> argparse.Namespace:
         default=0.2,
         help="Min compression ratio in lookback window (default: 0.2)",
     )
+    parser.add_argument(
+        "--u-breakout-window",
+        type=int,
+        default=24,
+        help="Allow entries only within this many bars after leaving compression (default: 24)",
+    )
     return parser.parse_args()
 
 
@@ -305,6 +329,7 @@ def main() -> None:
         u_compress_quantile=args.u_compress_quantile,
         u_compress_lookback=args.u_compress_lookback,
         u_compress_min_ratio=args.u_compress_min_ratio,
+        u_breakout_window=args.u_breakout_window,
     )
 
     raw_long_signal, raw_short_signal = build_signals(df, signal_cfg)
@@ -320,12 +345,20 @@ def main() -> None:
     print(f"Trade history written to: {trades_out}")
     if regime_cfg.mode != "none":
         blocked = int((~regime_ok).sum())
-        print(
-            f"Regime filter: {regime_cfg.mode} "
-            f"(u_window={regime_cfg.u_window}, compress_q={regime_cfg.u_compress_quantile}, "
-            f"lookback={regime_cfg.u_compress_lookback}, min_ratio={regime_cfg.u_compress_min_ratio}) "
-            f"blocked bars: {blocked}",
-        )
+        if regime_cfg.mode == "u-compress":
+            print(
+                f"Regime filter: {regime_cfg.mode} "
+                f"(u_window={regime_cfg.u_window}, compress_q={regime_cfg.u_compress_quantile}, "
+                f"lookback={regime_cfg.u_compress_lookback}, min_ratio={regime_cfg.u_compress_min_ratio}) "
+                f"blocked bars: {blocked}",
+            )
+        else:
+            print(
+                f"Regime filter: {regime_cfg.mode} "
+                f"(u_window={regime_cfg.u_window}, compress_q={regime_cfg.u_compress_quantile}, "
+                f"breakout_window={regime_cfg.u_breakout_window}) "
+                f"blocked bars: {blocked}",
+            )
     print_summary(long_signal, short_signal, trades)
 
 
