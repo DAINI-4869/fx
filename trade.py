@@ -35,7 +35,7 @@ class RegimeFilterConfig:
 
 @dataclass(frozen=True)
 class TrendDirectionConfig:
-    mode: str = "price-ma"  # none | price-ma | ma-slope
+    mode: str = "price-ma"  # none | price-ma | ma-slope | ma-slope-band
     ma_window: int = 288
     neutral_band: float = 0.001
     slope_eps: float = 0.0
@@ -180,6 +180,12 @@ def apply_trend_direction_filter(
         slope = ma.diff()
         trend_up = slope > trend_cfg.slope_eps
         trend_down = slope < -trend_cfg.slope_eps
+    elif trend_cfg.mode == "ma-slope-band":
+        slope = ma.diff()
+        upper = ma * (1.0 + trend_cfg.neutral_band)
+        lower = ma * (1.0 - trend_cfg.neutral_band)
+        trend_up = (slope > trend_cfg.slope_eps) & (close > upper)
+        trend_down = (slope < -trend_cfg.slope_eps) & (close < lower)
     else:
         raise ValueError(f"Unsupported trend filter mode: {trend_cfg.mode}")
 
@@ -359,6 +365,13 @@ def print_run_config(
             f" ma_window={trend_cfg.ma_window},"
             f" slope_eps={trend_cfg.slope_eps}"
         )
+    elif trend_cfg.mode == "ma-slope-band":
+        print(
+            "  trend:"
+            f" ma_window={trend_cfg.ma_window},"
+            f" slope_eps={trend_cfg.slope_eps},"
+            f" neutral_band={trend_cfg.neutral_band}"
+        )
 
 
 def parse_args() -> argparse.Namespace:
@@ -447,7 +460,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--trend-filter",
-        choices=["none", "price-ma", "ma-slope"],
+        choices=["none", "price-ma", "ma-slope", "ma-slope-band"],
         default=DEFAULT_TREND_CONFIG.mode,
         help=f"Trend direction filter mode (default: {DEFAULT_TREND_CONFIG.mode})",
     )
@@ -615,10 +628,17 @@ def main() -> None:
                 f"(ma_window={trend_cfg.ma_window}, neutral_band={trend_cfg.neutral_band}) "
                 f"blocked bars: {trend_blocked}",
             )
-        else:
+        elif trend_cfg.mode == "ma-slope":
             print(
                 f"Trend filter: {trend_cfg.mode} "
                 f"(ma_window={trend_cfg.ma_window}, slope_eps={trend_cfg.slope_eps}) "
+                f"blocked bars: {trend_blocked}",
+            )
+        else:
+            print(
+                f"Trend filter: {trend_cfg.mode} "
+                f"(ma_window={trend_cfg.ma_window}, slope_eps={trend_cfg.slope_eps}, "
+                f"neutral_band={trend_cfg.neutral_band}) "
                 f"blocked bars: {trend_blocked}",
             )
     print_summary(long_signal, short_signal, trades)
