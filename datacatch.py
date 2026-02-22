@@ -12,6 +12,7 @@ import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
+from pathlib import Path
 
 BASE_URL = "https://datafeed.dukascopy.com/datafeed"
 
@@ -166,6 +167,46 @@ def write_csv(path: str, bars: dict[dt.datetime, Bar]) -> int:
     return count
 
 
+def fetch_hours(
+    symbol: str,
+    hours: list[dt.datetime],
+    workers: int,
+    timeout: float,
+    retries: int,
+    progress_every: int = 100,
+    progress_prefix: str = "Progress",
+) -> tuple[dict[dt.datetime, Bar], list[dt.datetime]]:
+    bars_all: dict[dt.datetime, Bar] = {}
+    failed_hours: list[dt.datetime] = []
+    done = 0
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
+        futures = {
+            executor.submit(fetch_hour_ticks, symbol, h, timeout, retries): h for h in hours
+        }
+        total = len(futures)
+        for future in concurrent.futures.as_completed(futures):
+            h = futures[future]
+            try:
+                chunk = future.result()
+                bars_all.update(chunk)
+            except Exception as exc:  # noqa: BLE001
+                failed_hours.append(h)
+                print(f"Failed {h.isoformat()}: {exc}", file=sys.stderr, flush=True)
+
+            done += 1
+            if done % progress_every == 0 or done == total:
+                print(f"{progress_prefix}: {done}/{total}", flush=True)
+
+    return bars_all, failed_hours
+
+
+def write_failed_hours(path: str, failed_hours: list[dt.datetime]) -> None:
+    with open(path, "w", encoding="utf-8") as f:
+        for hour in sorted(failed_hours):
+            f.write(f"{hour.isoformat()}\n")
+
+
 def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Fetch 1 year of Dukascopy ticks and build 5-minute OHLCV CSV."
@@ -191,10 +232,33 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         "--timeout",
         type=float,
         default=10.0,
-        help="Per-request timeout seconds (default: 20.0)",
+        help="Per-request timeout seconds (default: 10.0)",
     )
     parser.add_argument(
         "--output", default="ohlc.csv", help="Output CSV path (default: ohlc.csv)"
+    )
+    parser.add_argument(
+        "--recovery-passes",
+        type=int,
+        default=2,
+        help="How many extra passes to retry only failed hours (default: 2)",
+    )
+    parser.add_argument(
+        "--recovery-workers",
+        type=int,
+        default=2,
+        help="Workers used in recovery passes (default: 2)",
+    )
+    parser.add_argument(
+        "--recovery-retries",
+        type=int,
+        default=6,
+        help="Retries per hour in recovery passes (default: 6)",
+    )
+    parser.add_argument(
+        "--failed-hours-out",
+        default=None,
+        help="Optional path to write remaining failed hours list (default: <output>_failed_hours.txt)",
     )
     return parser.parse_args(argv)
 
@@ -219,31 +283,50 @@ def main(argv: list[str]) -> int:
     print(f"Hourly files: {len(hours)} / workers: {args.workers}", flush=True)
     print(f"Timeout: {args.timeout}s / retries per hour: {args.retries}", flush=True)
 
-    bars_all: dict[dt.datetime, Bar] = {}
-    failed_hours: list[dt.datetime] = []
-    done = 0
-    with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as executor:
-        futures = {
-            executor.submit(fetch_hour_ticks, args.symbol, h, args.timeout, args.retries): h
-            for h in hours
-        }
-        total = len(futures)
-        for future in concurrent.futures.as_completed(futures):
-            h = futures[future]
-            try:
-                chunk = future.result()
-                bars_all.update(chunk)
-            except Exception as exc:  # noqa: BLE001
-                failed_hours.append(h)
-                print(f"Failed {h.isoformat()}: {exc}", file=sys.stderr, flush=True)
-            done += 1
-            if done % 100 == 0 or done == total:
-                print(f"Progress: {done}/{total}", flush=True)
+    bars_all, failed_hours = fetch_hours(
+        symbol=args.symbol,
+        hours=hours,
+        workers=args.workers,
+        timeout=args.timeout,
+        retries=args.retries,
+        progress_prefix="Progress",
+    )
+
+    remaining = sorted(set(failed_hours))
+    for p in range(1, args.recovery_passes + 1):
+        if not remaining:
+            break
+
+        print(
+            f"Recovery pass {p}/{args.recovery_passes}: retrying {len(remaining)} failed hours "
+            f"(workers={args.recovery_workers}, retries={args.recovery_retries})",
+            flush=True,
+        )
+        recovered_bars, still_failed = fetch_hours(
+            symbol=args.symbol,
+            hours=remaining,
+            workers=args.recovery_workers,
+            timeout=args.timeout,
+            retries=args.recovery_retries,
+            progress_prefix=f"Recovery {p}",
+            progress_every=20,
+        )
+        bars_all.update(recovered_bars)
+        remaining = sorted(set(still_failed))
 
     written = write_csv(args.output, bars_all)
     print(f"Wrote {written} bars to {args.output}", flush=True)
-    if failed_hours:
-        print(f"Failed hours after retries: {len(failed_hours)}", file=sys.stderr, flush=True)
+    if remaining:
+        failed_out = (
+            args.failed_hours_out
+            if args.failed_hours_out
+            else str(Path(args.output).with_name(f"{Path(args.output).stem}_failed_hours.txt"))
+        )
+        write_failed_hours(failed_out, remaining)
+        print(f"Failed hours after all passes: {len(remaining)}", file=sys.stderr, flush=True)
+        print(f"Failed hour list written to: {failed_out}", file=sys.stderr, flush=True)
+    else:
+        print("No remaining failed hours after recovery passes.", flush=True)
     return 0
 
 
