@@ -35,10 +35,14 @@ class RegimeFilterConfig:
 
 @dataclass(frozen=True)
 class TrendDirectionConfig:
-    mode: str = "price-ma"  # none | price-ma | ma-slope | ma-slope-band
+    mode: str = "ma-slope"  # none | price-ma | ma-slope | ma-slope-band
     ma_window: int = 288
-    neutral_band: float = 0.001
-    slope_eps: float = 0.0
+    neutral_band: float = 0.0005
+    slope_eps: float = 0.0001
+    slope_eps_mode: str = "fixed"  # fixed | sigma | atr
+    slope_eps_k: float = 0.02
+    slope_eps_window: int = 288
+    atr_period: int = 14
 
 
 @dataclass(frozen=True)
@@ -169,7 +173,29 @@ def apply_trend_direction_filter(
         return long_signal, short_signal, allowed
 
     close = df["close"]
+    high = df["high"]
+    low = df["low"]
     ma = close.rolling(trend_cfg.ma_window, min_periods=trend_cfg.ma_window).mean()
+    slope = ma.diff()
+
+    if trend_cfg.slope_eps_mode == "fixed":
+        eps_series = pd.Series(trend_cfg.slope_eps, index=df.index)
+    elif trend_cfg.slope_eps_mode == "sigma":
+        # Price-diff sigma keeps units aligned with slope (price per bar).
+        sigma = close.diff().rolling(trend_cfg.slope_eps_window, min_periods=trend_cfg.slope_eps_window).std()
+        eps_series = trend_cfg.slope_eps_k * sigma
+    elif trend_cfg.slope_eps_mode == "atr":
+        prev_close = close.shift(1)
+        tr = pd.concat(
+            [(high - low), (high - prev_close).abs(), (low - prev_close).abs()],
+            axis=1,
+        ).max(axis=1)
+        atr = tr.rolling(trend_cfg.atr_period, min_periods=trend_cfg.atr_period).mean()
+        eps_series = trend_cfg.slope_eps_k * atr
+    else:
+        raise ValueError(f"Unsupported slope eps mode: {trend_cfg.slope_eps_mode}")
+
+    eps_series = eps_series.fillna(np.inf)
 
     if trend_cfg.mode == "price-ma":
         upper = ma * (1.0 + trend_cfg.neutral_band)
@@ -177,15 +203,13 @@ def apply_trend_direction_filter(
         trend_up = close > upper
         trend_down = close < lower
     elif trend_cfg.mode == "ma-slope":
-        slope = ma.diff()
-        trend_up = slope > trend_cfg.slope_eps
-        trend_down = slope < -trend_cfg.slope_eps
+        trend_up = slope > eps_series
+        trend_down = slope < -eps_series
     elif trend_cfg.mode == "ma-slope-band":
-        slope = ma.diff()
         upper = ma * (1.0 + trend_cfg.neutral_band)
         lower = ma * (1.0 - trend_cfg.neutral_band)
-        trend_up = (slope > trend_cfg.slope_eps) & (close > upper)
-        trend_down = (slope < -trend_cfg.slope_eps) & (close < lower)
+        trend_up = (slope > eps_series) & (close > upper)
+        trend_down = (slope < -eps_series) & (close < lower)
     else:
         raise ValueError(f"Unsupported trend filter mode: {trend_cfg.mode}")
 
@@ -363,14 +387,22 @@ def print_run_config(
         print(
             "  trend:"
             f" ma_window={trend_cfg.ma_window},"
-            f" slope_eps={trend_cfg.slope_eps}"
+            f" slope_eps={trend_cfg.slope_eps},"
+            f" slope_eps_mode={trend_cfg.slope_eps_mode},"
+            f" slope_eps_k={trend_cfg.slope_eps_k},"
+            f" slope_eps_window={trend_cfg.slope_eps_window},"
+            f" atr_period={trend_cfg.atr_period}"
         )
     elif trend_cfg.mode == "ma-slope-band":
         print(
             "  trend:"
             f" ma_window={trend_cfg.ma_window},"
             f" slope_eps={trend_cfg.slope_eps},"
-            f" neutral_band={trend_cfg.neutral_band}"
+            f" neutral_band={trend_cfg.neutral_band},"
+            f" slope_eps_mode={trend_cfg.slope_eps_mode},"
+            f" slope_eps_k={trend_cfg.slope_eps_k},"
+            f" slope_eps_window={trend_cfg.slope_eps_window},"
+            f" atr_period={trend_cfg.atr_period}"
         )
 
 
@@ -484,6 +516,30 @@ def parse_args() -> argparse.Namespace:
         help=f"Slope epsilon for ma-slope mode (default: {DEFAULT_TREND_CONFIG.slope_eps})",
     )
     parser.add_argument(
+        "--trend-slope-eps-mode",
+        choices=["fixed", "sigma", "atr"],
+        default=DEFAULT_TREND_CONFIG.slope_eps_mode,
+        help=f"Slope epsilon mode for ma-slope modes (default: {DEFAULT_TREND_CONFIG.slope_eps_mode})",
+    )
+    parser.add_argument(
+        "--trend-slope-eps-k",
+        type=float,
+        default=DEFAULT_TREND_CONFIG.slope_eps_k,
+        help=f"Multiplier k for sigma/atr epsilon mode (default: {DEFAULT_TREND_CONFIG.slope_eps_k})",
+    )
+    parser.add_argument(
+        "--trend-slope-eps-window",
+        type=int,
+        default=DEFAULT_TREND_CONFIG.slope_eps_window,
+        help=f"Rolling window for sigma epsilon mode (default: {DEFAULT_TREND_CONFIG.slope_eps_window})",
+    )
+    parser.add_argument(
+        "--trend-atr-period",
+        type=int,
+        default=DEFAULT_TREND_CONFIG.atr_period,
+        help=f"ATR period for atr epsilon mode (default: {DEFAULT_TREND_CONFIG.atr_period})",
+    )
+    parser.add_argument(
         "--regime-filter",
         choices=["none", "u-compress", "u-breakout"],
         default=DEFAULT_REGIME_CONFIG.mode,
@@ -569,6 +625,10 @@ def main() -> None:
         ma_window=args.trend_ma_window,
         neutral_band=args.trend_neutral_band,
         slope_eps=args.trend_slope_eps,
+        slope_eps_mode=args.trend_slope_eps_mode,
+        slope_eps_k=args.trend_slope_eps_k,
+        slope_eps_window=args.trend_slope_eps_window,
+        atr_period=args.trend_atr_period,
     )
     print_run_config(
         csv_path=csv_path,
@@ -631,14 +691,18 @@ def main() -> None:
         elif trend_cfg.mode == "ma-slope":
             print(
                 f"Trend filter: {trend_cfg.mode} "
-                f"(ma_window={trend_cfg.ma_window}, slope_eps={trend_cfg.slope_eps}) "
+                f"(ma_window={trend_cfg.ma_window}, slope_eps={trend_cfg.slope_eps}, "
+                f"slope_eps_mode={trend_cfg.slope_eps_mode}, slope_eps_k={trend_cfg.slope_eps_k}, "
+                f"slope_eps_window={trend_cfg.slope_eps_window}, atr_period={trend_cfg.atr_period}) "
                 f"blocked bars: {trend_blocked}",
             )
         else:
             print(
                 f"Trend filter: {trend_cfg.mode} "
                 f"(ma_window={trend_cfg.ma_window}, slope_eps={trend_cfg.slope_eps}, "
-                f"neutral_band={trend_cfg.neutral_band}) "
+                f"neutral_band={trend_cfg.neutral_band}, slope_eps_mode={trend_cfg.slope_eps_mode}, "
+                f"slope_eps_k={trend_cfg.slope_eps_k}, slope_eps_window={trend_cfg.slope_eps_window}, "
+                f"atr_period={trend_cfg.atr_period}) "
                 f"blocked bars: {trend_blocked}",
             )
     print_summary(long_signal, short_signal, trades)
