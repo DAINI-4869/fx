@@ -24,7 +24,9 @@ class RegimeFilterConfig:
     mode: str = "none"  # none | u-compress
     u_window: int = 200
     u_min_periods: int = 50
-    u_expand_quantile: float = 0.8
+    u_compress_quantile: float = 0.35
+    u_compress_lookback: int = 96
+    u_compress_min_ratio: float = 0.2
 
 
 @dataclass(frozen=True)
@@ -60,13 +62,11 @@ def build_signals(df: pd.DataFrame, cfg: SignalConfig) -> tuple[pd.Series, pd.Se
     v = xsq.ewm(span=cfg.span, adjust=False).mean()
     sigma = np.sqrt(v)
 
-    # log(sigma) の2階差分（加速度）
-    u = np.log(np.maximum(sigma.to_numpy(), 1e-12))
-    s = np.r_[np.nan, np.diff(u)]
-    a = np.r_[np.nan, np.nan, np.diff(s[1:])]
+    # log(sigma) とその2階差分（加速度）
+    u_series = pd.Series(np.log(np.maximum(sigma.to_numpy(), 1e-12)), index=df.index)
+    a = u_series.diff().diff()
 
     # 過熱（上位80%）
-    u_series = pd.Series(u, index=df.index)
     u_q = u_series.rolling(cfg.qwin, min_periods=cfg.min_periods).quantile(cfg.quantile)
     overheat = u_series >= u_q
 
@@ -75,7 +75,7 @@ def build_signals(df: pd.DataFrame, cfg: SignalConfig) -> tuple[pd.Series, pd.Se
     body_ratio = (c - o).abs() / rng
     close_pos = (c - l) / rng
 
-    stall = pd.Series(a, index=df.index) < 0
+    stall = a < 0
     not_wick = body_ratio >= cfg.min_body_ratio
 
     long_signal = overheat & stall & not_wick & (close_pos <= cfg.long_close_pos_max)
@@ -107,15 +107,17 @@ def apply_regime_filter(
 
     if regime_cfg.mode == "u-compress":
         u_series = compute_u_series(df, span=signal_cfg.span)
-        # Avoid expansion regime: reject bars where u is expanding too fast.
-        du = u_series.diff()
-        du_high_q = du.rolling(
+        u_low_q = u_series.rolling(
             regime_cfg.u_window,
             min_periods=regime_cfg.u_min_periods,
-        ).quantile(regime_cfg.u_expand_quantile)
-        not_expanding_fast = (du <= du_high_q).fillna(False)
-
-        regime_ok = not_expanding_fast
+        ).quantile(regime_cfg.u_compress_quantile)
+        compress_now = (u_series <= u_low_q).fillna(False)
+        compress_ratio_recent = (
+            compress_now.shift(1)
+            .rolling(regime_cfg.u_compress_lookback, min_periods=1)
+            .mean()
+        )
+        regime_ok = (compress_ratio_recent >= regime_cfg.u_compress_min_ratio).fillna(False)
         return (long_signal & regime_ok), (short_signal & regime_ok), regime_ok
 
     raise ValueError(f"Unsupported regime filter mode: {regime_cfg.mode}")
@@ -266,10 +268,22 @@ def parse_args() -> argparse.Namespace:
         help="Min periods for rolling quantile in u filter (default: 50)",
     )
     parser.add_argument(
-        "--u-expand-quantile",
+        "--u-compress-quantile",
         type=float,
-        default=0.8,
-        help="Max allowed expansion-speed quantile for du (default: 0.8)",
+        default=0.35,
+        help="Allow entries only when u <= rolling quantile(u) (default: 0.35)",
+    )
+    parser.add_argument(
+        "--u-compress-lookback",
+        type=int,
+        default=96,
+        help="Require compression observed within this many bars (default: 96)",
+    )
+    parser.add_argument(
+        "--u-compress-min-ratio",
+        type=float,
+        default=0.2,
+        help="Min compression ratio in lookback window (default: 0.2)",
     )
     return parser.parse_args()
 
@@ -288,7 +302,9 @@ def main() -> None:
         mode=args.regime_filter,
         u_window=args.u_window,
         u_min_periods=args.u_min_periods,
-        u_expand_quantile=args.u_expand_quantile,
+        u_compress_quantile=args.u_compress_quantile,
+        u_compress_lookback=args.u_compress_lookback,
+        u_compress_min_ratio=args.u_compress_min_ratio,
     )
 
     raw_long_signal, raw_short_signal = build_signals(df, signal_cfg)
@@ -306,7 +322,8 @@ def main() -> None:
         blocked = int((~regime_ok).sum())
         print(
             f"Regime filter: {regime_cfg.mode} "
-            f"(u_window={regime_cfg.u_window}, expand_q={regime_cfg.u_expand_quantile}) "
+            f"(u_window={regime_cfg.u_window}, compress_q={regime_cfg.u_compress_quantile}, "
+            f"lookback={regime_cfg.u_compress_lookback}, min_ratio={regime_cfg.u_compress_min_ratio}) "
             f"blocked bars: {blocked}",
         )
     print_summary(long_signal, short_signal, trades)
